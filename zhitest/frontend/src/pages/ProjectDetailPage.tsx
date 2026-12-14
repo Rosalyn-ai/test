@@ -3,6 +3,7 @@ import { Alert, Button, Card, Checkbox, Descriptions, Input, Space, Statistic, T
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { errorText } from "../api/client";
+import { SourceSnapshotCard } from "../components/SourceSnapshotCard";
 import {
   checkTarget,
   confirmOpenApi,
@@ -458,6 +459,7 @@ export function ProjectDetailPage() {
           message={`生成任务 ${generation.data.status}（${generation.data.model ? `${generation.data.provider} / ${generation.data.model}` : generation.data.provider}）成功 ${generation.data.succeededCount} / 失败 ${generation.data.failedCount}`}
         />
       ) : null}
+      <SourceSnapshotCard key={projectId} projectId={projectId} />
       <Card title="接口">
         {(endpoints.data ?? []).length === 0 ? "尚未载入契约" : null}
         {(endpoints.data ?? []).map((item) => (

@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import io
 import uuid
+import zipfile
 from typing import Any, Callable
 
 from sqlalchemy import select
@@ -14,7 +16,8 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import utcnow
 from app.core.errors import AppError
-from app.models.testing import ApiEndpoint
+from app.models.testing import ApiEndpoint, SourceSnapshot
+from app.models.project import Project
 from app.models.user import User
 from app.modules.analysis.target_tree import (
     analyze_sources,
@@ -91,6 +94,43 @@ def build_target_tree(
             "配置 ZHITEST_GITHUB_TOKEN 后可完整分析"
         )
 
+    return _store_tree(db, user, project, files, skipped, warning, {
+        "repoUrl": repo_url, "ref": pinned_ref,
+    })
+
+
+def build_snapshot_tree(db: Session, user: User, project_id: uuid.UUID, snapshot_id: str) -> dict[str, Any]:
+    project = get_owned_project(db, user, project_id)
+    snapshot = db.get(SourceSnapshot, (project.id, snapshot_id))
+    if snapshot is None:
+        raise AppError(404, "NOT_FOUND", "找不到该项目的源码快照")
+    files: dict[str, str] = {}
+    skipped: list[dict[str, str]] = []
+    with zipfile.ZipFile(io.BytesIO(snapshot.archive)) as archive:
+        entries = sorted(
+            (entry for entry in archive.infolist() if not entry.is_dir() and is_analyzable(entry.filename)),
+            key=lambda entry: entry.filename,
+        )
+        for entry in entries[:DEFAULT_MAX_FILES]:
+            path = entry.filename.replace("\\", "/")
+            try:
+                files[path] = archive.read(entry).decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                if len(skipped) < MAX_SKIPPED:
+                    skipped.append({"path": path, "reason": _reason_of(exc)})
+    warning = f"仅分析前 {DEFAULT_MAX_FILES} 个源码文件" if len(entries) > DEFAULT_MAX_FILES else None
+    return _store_tree(db, user, project, files, skipped, warning, {"snapshotId": snapshot_id})
+
+
+def _store_tree(
+    db: Session,
+    user: User,
+    project: Project,
+    files: dict[str, str],
+    skipped: list[dict[str, str]],
+    warning: str | None,
+    source: dict[str, str],
+) -> dict[str, Any]:
     analysis = analyze_sources(files)
     endpoints = [
         {"id": str(item.id), "method": item.method, "path": item.path}
@@ -105,8 +145,7 @@ def build_target_tree(
 
     payload: dict[str, Any] = {
         "projectId": str(project.id),
-        "repoUrl": repo_url,
-        "ref": pinned_ref,
+        **source,
         "analyzedAt": utcnow().isoformat(),
         "stats": analysis["stats"],
         "tree": analysis["tree"],
@@ -125,11 +164,11 @@ def build_target_tree(
         resource_type="project",
         resource_id=str(project.id),
         detail={
-            "repoUrl": repo_url,
+            **source,
             "targetCount": analysis["stats"]["targetCount"],
             "endpointCount": len(endpoints),
             "fileCount": len(files),
-            "rateLimited": rate_limited,
+            "rateLimited": bool(warning and "限流" in warning),
         },
     )
     db.flush()

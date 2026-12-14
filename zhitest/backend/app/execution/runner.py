@@ -38,6 +38,9 @@ def execute_run(
     run = db.get(TestRun, run_id)
     if run is None or run.status not in {"running", "cancelling"}:
         return
+    if run.snapshot.get("mode") == "pytest":
+        _execute_source_run(db, run)
+        return
     project = db.get(Project, run.project_id)
     if project is None:
         _finish(db, run, "failed", "项目不存在", coverage_transport)
@@ -123,6 +126,36 @@ def _execute_with_retry(base_url: str, rendered: Any, sender: Transport) -> dict
         outcome = _execute_case(base_url, rendered, sender)
         outcome["attempt_count"] = 2
     return outcome
+
+
+def _execute_source_run(db: Session, run: TestRun) -> None:
+    from app.execution.source_runner import execute_source_test
+    from app.models.testing import SourceSnapshot
+
+    version = db.get(TestCaseVersion, uuid.UUID(run.snapshot["caseVersionIds"][0]))
+    if version is None or not version.pytest_code:
+        _finish(db, run, "failed", "找不到已审核的 pytest 版本")
+        return
+    if run.cancel_requested or run.status == "cancelling":
+        _skip_rest(db, run, [version], 1, "用户取消")
+        _finish(db, run, "cancelled", "用户取消")
+        return
+    snapshot = db.get(SourceSnapshot, (run.project_id, run.snapshot["snapshotId"]))
+    if snapshot is None:
+        _finish(db, run, "failed", "源码快照不存在")
+        return
+    request = {"method": "PYTEST", "url": version.relative_path, "snapshotId": snapshot.digest}
+    code, output, run.coverage = execute_source_test(snapshot.archive, version.pytest_code)
+    if code in {0, 1}:
+        outcome = {
+            **_error_outcome(request, "pytest_failed" if code else None, "pytest 断言失败" if code else None, 1, body=output),
+            "status": "assertion_failed" if code else "passed",
+        }
+    else:
+        outcome = _error_outcome(request, "pytest_execution_error", output[:200], 1, body=output)
+    _save_result(db, run, version, 1, outcome)
+    db.commit()
+    _finish(db, run, "succeeded" if code in {0, 1} else "failed", None if code in {0, 1} else output[:200])
 
 
 def _execute_read_batch(
@@ -302,9 +335,10 @@ def _finish(
     # US-08.3：覆盖率采集放在写报告之前，结果随报告一起持久化。
     # 覆盖工具故障绝不影响 run.status / 计数 / 结果，因此这里再兜一层异常处理。
     try:
-        run.coverage = collect_coverage(
-            run.snapshot.get("coverageEndpoint"), transport=coverage_transport
-        )
+        if run.snapshot.get("mode") != "pytest":
+            run.coverage = collect_coverage(
+                run.snapshot.get("coverageEndpoint"), transport=coverage_transport
+            )
     except Exception as exc:  # noqa: BLE001 - 覆盖率不得影响执行结果
         logger.warning("覆盖率采集失败 run=%s: %s", run.id, exc)
         run.coverage = {

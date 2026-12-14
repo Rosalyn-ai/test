@@ -62,6 +62,7 @@ export interface Assertion {
 
 export interface CaseVersion {
   dependencies?: string[];
+  pytestCode?: string | null;
   id: string;
   caseId: string;
   projectId: string | null;
@@ -125,9 +126,46 @@ export interface ReportItem {
     skippedCount: number;
     passRate: number | null;
     passRateText: string;
+    coverage?: {
+      status: string;
+      message?: string;
+      lineCoverage?: number | null;
+      coveredLines?: number;
+      totalLines?: number;
+      files?: { path: string; lineCoverage: number | null; coveredLines: number; totalLines: number }[];
+    } | null;
     snapshot: { baseUrl?: string; specVersions?: number[]; siteScan?: SiteScanSummary };
     results: RunItem["results"];
   };
+}
+
+export interface SourceTargetTree {
+  snapshotId?: string;
+  warning?: string | null;
+  targets: { id: string; path: string; qualifiedName: string; language: string; kind: string; line: number }[];
+  parseErrors: { path: string; reason?: string; message?: string }[];
+}
+
+export function uploadSourceSnapshot(projectId: string, file: File) {
+  return unwrap<{ snapshotId: string; fileCount: number; unpackedBytes: number }>(
+    http.post(`/projects/${projectId}/source-snapshots`, file, { headers: { "Content-Type": "application/zip" } }),
+  );
+}
+
+export function analyzeSourceSnapshot(projectId: string, snapshotId: string) {
+  return unwrap<SourceTargetTree>(http.post(`/projects/${projectId}/target-tree`, { snapshotId }));
+}
+
+export function getSourceTargetTree(projectId: string) {
+  return unwrap<SourceTargetTree>(http.get(`/projects/${projectId}/target-tree`));
+}
+
+export function generateSourceCase(projectId: string, targetId: string, args: unknown[], expected: unknown) {
+  return unwrap<CaseVersion>(http.post(`/projects/${projectId}/source-cases`, { targetId, args, expected }));
+}
+
+export function runSourceCase(versionId: string) {
+  return unwrap<{ id: string }>(http.post(`/source-cases/${versionId}/runs`));
 }
 
 export function loadDemoContract(projectId: string) {
@@ -162,7 +200,7 @@ export function rejectCase(versionId: string, reason: string) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/reject`, { reason }));
 }
 
-export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[]; dependencies?: string[] }) {
+export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[]; dependencies?: string[]; pytestCode?: string }) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/edit`, body));
 }
 

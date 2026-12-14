@@ -188,6 +188,19 @@ export function ReportPage() {
               </div>
             </Card>
           ) : null}
+          <Card title="行覆盖率" size="small">
+            {data.coverage && (data.coverage.status === "collected" || data.coverage.status === "available") ? (
+              <>
+                <Typography.Text>
+                  {data.coverage.lineCoverage == null ? "无可统计的代码行" : `${data.coverage.lineCoverage}%`}
+                  {data.coverage.totalLines ? `（${data.coverage.coveredLines ?? 0} / ${data.coverage.totalLines} 行）` : ""}
+                </Typography.Text>
+                <List size="small" pagination={{ pageSize: 8 }} dataSource={data.coverage.files ?? []}
+                  locale={{ emptyText: "暂无文件明细" }}
+                  renderItem={(file) => <List.Item>{file.path} · {file.coveredLines}/{file.totalLines} 行</List.Item>} />
+              </>
+            ) : <Alert type="info" showIcon message={data.coverage?.message ?? "未采集行覆盖率"} />}
+          </Card>
           <List
             header="原始结果"
             dataSource={data.results}

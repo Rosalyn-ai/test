@@ -59,7 +59,7 @@ def test_source_snapshot_upload_is_idempotent(client: TestClient, db_session: Se
     assert rejected.status_code == 422
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("src/example.py", "VALUE = 42\n")
+        bundle.writestr("src/example.py", "def add(a, b):\n    return a + b\n")
     payload = archive.getvalue()
     first = client.post(url, content=payload, headers=headers)
     second = client.post(url, content=payload, headers=headers)
@@ -69,6 +69,52 @@ def test_source_snapshot_upload_is_idempotent(client: TestClient, db_session: Se
     assert data["fileCount"] == 1
     row = db_session.get(testing_models.SourceSnapshot, (uuid.UUID(project_id), data["snapshotId"]))
     assert row is not None and row.archive == payload
+    target_url = f"/api/v1/projects/{project_id}/target-tree"
+    analyzed = client.post(target_url, json={"snapshotId": data["snapshotId"]})
+    assert analyzed.status_code == 200, analyzed.text
+    tree = analyzed.json()["data"]
+    assert tree["snapshotId"] == data["snapshotId"]
+    assert any(target["path"] == "src/example.py" for target in tree["targets"])
+    assert client.get(target_url).json()["data"] == tree
+    other_project_id = _project(client, "other-snapshot-project")
+    forbidden = client.post(f"/api/v1/projects/{other_project_id}/target-tree", json={"snapshotId": data["snapshotId"]})
+    assert forbidden.status_code == 404
+
+
+def test_source_case_requires_review_and_writes_coverage_report(client, db_session, monkeypatch) -> None:
+    from app.execution.runner import execute_run
+    from app.modules.testing.service import claim_run
+
+    project_id = _project(client, "source-flow")
+    root = f"/api/v1/projects/{project_id}"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("example.py", "def add(a, b):\n    return a + b\n")
+    snapshot = client.post(f"{root}/source-snapshots", content=archive.getvalue(), headers={"Content-Type": "application/zip"})
+    tree = client.post(f"{root}/target-tree", json={"snapshotId": snapshot.json()["data"]["snapshotId"]})
+    target = next(item for item in tree.json()["data"]["targets"] if item["kind"] == "function")
+    draft = client.post(f"{root}/source-cases", json={"targetId": target["id"], "args": [1, 2], "expected": 3})
+    assert draft.status_code == 201, draft.text
+    version = draft.json()["data"]
+    route = f"/api/v1/source-cases/{version['id']}/runs"
+    assert client.post(route).status_code == 422
+    assert client.post(f"/api/v1/case-versions/{version['id']}/submit").status_code == 200
+    assert client.post(f"/api/v1/case-versions/{version['id']}/approve").status_code == 200
+    queued = client.post(route)
+    assert queued.status_code == 202, queued.text
+    run_id = uuid.UUID(queued.json()["data"]["id"])
+    assert claim_run(db_session, "source-test") == run_id
+
+    def sandbox(payload, code):
+        assert payload == archive.getvalue()
+        assert "assert actual ==" in code
+        return 0, "1 passed", {"status": "unavailable", "message": "coverage test unavailable", "files": []}
+
+    monkeypatch.setattr("app.execution.source_runner.execute_source_test", sandbox)
+    execute_run(db_session, run_id)
+    report = client.get(f"/api/v1/runs/{run_id}/report").json()["data"]["data"]
+    assert report["passedCount"] == 1
+    assert report["coverage"]["status"] == "unavailable"
 
 
 def test_openapi_preview_and_confirm_generates_drafts(client: TestClient, db_session: Session) -> None:

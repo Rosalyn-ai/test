@@ -264,7 +264,7 @@ def suite_versions(db: Session, suite: Suite) -> list[TestCaseVersion]:
             .order_by(TestCaseVersion.version_number.desc())
             .limit(1)
         )
-        if version is None or version.review_status != "confirmed" or not version.assertions:
+        if version is None or version.method == "PYTEST" or version.review_status != "confirmed" or not version.assertions:
             raise AppError(422, "VALIDATION_ERROR", "用例集包含未确认或空断言用例")
         versions.append(version)
     return versions

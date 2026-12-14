@@ -3,7 +3,7 @@ import { Alert, Button, Drawer, Form, Input, Modal, Select, Space, Table, Tabs, 
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { errorText } from "../api/client";
-import { approveCase, batchReview, editCase, listCases, rejectCase, submitCase } from "../api/resources";
+import { approveCase, batchReview, editCase, listCases, rejectCase, runSourceCase, submitCase } from "../api/resources";
 import type { CaseVersion } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { REVIEW_LABEL } from "../utils/format";
@@ -23,6 +23,7 @@ export function ReviewPage() {
   const [current, setCurrent] = useState<CaseVersion | null>(null);
   const [name, setName] = useState("");
   const [dependencies, setDependencies] = useState<string[]>([]);
+  const [pytestCode, setPytestCode] = useState("");
   const [rejectOpen, setRejectOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -56,7 +57,7 @@ export function ReviewPage() {
       if (action === "submit") return submitCase(current.id);
       if (action === "approve") return approveCase(current.id);
       if (action === "reject") return rejectCase(current.id, reason);
-      return editCase(current.id, { name, dependencies });
+      return editCase(current.id, current.method === "PYTEST" ? { name, pytestCode } : { name, dependencies });
     },
     onSuccess: async (envelope) => {
       setMessage(null);
@@ -129,6 +130,7 @@ export function ReviewPage() {
             setCurrent(record);
             setName(record.name);
             setDependencies(record.dependencies ?? []);
+            setPytestCode(record.pytestCode ?? "");
             setMessage(null);
           },
         })}
@@ -166,14 +168,24 @@ export function ReviewPage() {
               <Form.Item label="用例名称">
                 <Input value={name} onChange={(event) => setName(event.target.value)} />
               </Form.Item>
-              <Form.Item label="前置用例">
+              {current.method === "PYTEST" ? <Form.Item label="pytest 代码">
+                <Input.TextArea rows={10} value={pytestCode} onChange={(event) => setPytestCode(event.target.value)} />
+              </Form.Item> : <Form.Item label="前置用例">
                 <Select mode="multiple" value={dependencies} onChange={setDependencies}
                   optionFilterProp="label"
                   options={(dependencyCases.data ?? []).filter((item) => item.caseId !== current.caseId)
                     .map((item) => ({ value: item.caseId, label: item.name }))} />
-              </Form.Item>
+              </Form.Item>}
             </Form>
             <Space wrap>
+              {current.method === "PYTEST" && current.reviewStatus === "confirmed" && (
+                <Button type="primary" onClick={async () => {
+                  try {
+                    await runSourceCase(current.id);
+                    navigate("/runs");
+                  } catch (error) { setMessage(errorText(error)); }
+                }}>隔离执行 pytest</Button>
+              )}
               <Button onClick={() => act.mutate("edit")} loading={act.isPending}>
                 保存修改
               </Button>

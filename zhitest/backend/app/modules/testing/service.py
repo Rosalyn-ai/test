@@ -559,6 +559,8 @@ def edit_version(
     """
     current = get_version_for_user(db, user, version_id)
     _require_latest(db, current)
+    if current.method == "PYTEST" and (method is not None or body is not None or relative_path is not None):
+        raise AppError(422, "INVALID_SOURCE_CASE", "源码测试所属快照和路径不可修改")
     if dependencies is not None:
         case = db.get(TestCase, current.case_id)
         if str(current.case_id) in dependencies or len(set(dependencies)) != len(dependencies):
@@ -696,7 +698,7 @@ def edit_version(
 def executable_versions(db: Session, project_id: uuid.UUID) -> list[TestCaseVersion]:
     chosen: list[TestCaseVersion] = []
     for version in latest_versions(db, project_id):
-        if version.review_status == "confirmed" and version.enabled and version.assertions:
+        if version.method != "PYTEST" and version.review_status == "confirmed" and version.enabled and version.assertions:
             chosen.append(version)
     return chosen
 
