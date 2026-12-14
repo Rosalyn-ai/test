@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1 import admin, auth, dashboard, github, health, platform, projects, site, testing
+from app.api.v1 import admin, auth, dashboard, github, health, platform, projects, sharing, site, testing
 
 api_router = APIRouter()
 api_router.include_router(health.router, tags=["health"])
@@ -10,5 +10,6 @@ api_router.include_router(testing.router, tags=["testing"])
 api_router.include_router(platform.router, tags=["platform"])
 api_router.include_router(github.router, tags=["github"])
 api_router.include_router(site.router, tags=["site"])
+api_router.include_router(sharing.router, tags=["sharing"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
