@@ -211,7 +211,7 @@ def test_triage_text_stops_at_a_sentence_when_truncated() -> None:
         transport=httpx.MockTransport(handler),
     )
     text = provider.triage({"results": [], "passedCount": 0, "assertionFailedCount": 1, "passRateText": "0%"})
-    assert seen["body"]["max_tokens"] == 2048
+    assert seen["body"]["max_tokens"] == 4096
     assert "response_format" not in seen["body"]
     assert text.endswith("（已截断）")
     assert len(text) <= TRIAGE_CHAR_LIMIT

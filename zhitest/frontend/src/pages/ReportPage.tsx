@@ -1,14 +1,19 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Button, Card, Descriptions, List, Space, Tag, Typography } from "antd";
 import { useState } from "react";
 import { DownloadOutlined, FilePdfOutlined, FileImageOutlined, LinkOutlined, CopyOutlined } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { errorText } from "../api/client";
-import { createReportShare, downloadReport, getReport, listReports } from "../api/resources";
+import { createReportShare, downloadReport, getReport, listReports, regenerateReportAnalysis } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { RUN_LABEL, formatTime } from "../utils/format";
 
 export function ReportPage() {
+  const queryClient = useQueryClient();
+  const analysis = useMutation({
+    mutationFn: regenerateReportAnalysis,
+    onSuccess: ({ data }) => queryClient.setQueryData(["report", data.runId], data),
+  });
   const projectId = useUiStore((state) => state.selectedProjectId);
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -144,10 +149,15 @@ export function ReportPage() {
           ) : shareNotice ? (
             <Alert type="info" showIcon style={{ marginTop: 8 }} message={shareNotice} />
           ) : null}
+          <Button loading={analysis.isPending} onClick={() => {
+            setExportError(null);
+            analysis.mutate(activeId, { onError: (error) => setExportError(errorText(error)) });
+          }}>用大模型生成研判</Button>
           <Alert
             type={report.data?.aiStatus === "succeeded" ? "success" : report.data?.aiStatus === "mock" ? "info" : "warning"}
             showIcon
-            message={report.data?.aiMessage}
+            message={data.aiModel ? `研判模型 ${data.aiModel}` : "测试研判"}
+            description={<div style={{ whiteSpace: "pre-wrap" }}>{report.data?.aiMessage}</div>}
           />
           <Card>
             <Descriptions column={{ xs: 1, md: 3 }}>

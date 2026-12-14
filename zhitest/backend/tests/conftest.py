@@ -24,7 +24,7 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from app.core.config import get_settings
+from app.core.config import get_settings, set_runtime_overrides
 from app.db.session import SessionLocal, engine
 from app.main import app
 from app.modules.bootstrap import bootstrap_admin
@@ -39,9 +39,11 @@ def migrated() -> None:
 @pytest.fixture(autouse=True)
 def clean_database() -> Generator[None, None, None]:
     _truncate()
+    set_runtime_overrides({})
     bootstrap_admin(get_settings())
     yield
     _truncate()
+    set_runtime_overrides({})
 
 
 @pytest.fixture(autouse=True)
@@ -68,7 +70,7 @@ def _truncate() -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE schedule_events, schedules, defect_candidates, notifications, idempotency_records, "
+                "TRUNCATE TABLE system_settings, schedule_events, schedules, defect_candidates, notifications, idempotency_records, "
                 "suite_items, suites, project_members, project_environments, data_reports, run_artifacts, "
                 "run_results, "
                 "test_runs, review_events, test_case_versions, generation_targets, test_cases, "

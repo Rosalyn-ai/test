@@ -924,6 +924,31 @@ def list_reports(db: Session, user: User, project_id: uuid.UUID) -> list[dict[st
     return [report_payload(item) for item in reports]
 
 
+def _model_report(db: Session, payload: dict[str, Any]) -> tuple[str, str, str | None]:
+    from app.modules.ai.llm_provider import apply_triage
+    from app.modules.system_settings.service import report_model_settings
+
+    settings = report_model_settings(db)
+    key = settings.llm_api_key.strip()
+    if not key:
+        raise AppError(422, "MODEL_NOT_CONFIGURED", "请在当前实例的系统配置中填写模型 API 密钥")
+    status, message = apply_triage(payload, base_url=settings.llm_base_url, model=settings.llm_model, api_key=key)
+    return status, message, settings.llm_model
+
+
+def regenerate_report_analysis(db: Session, user: User, run_id: uuid.UUID) -> DataReport:
+    report = report_for_run(db, user, run_id)
+    status, message, model = _model_report(db, report.payload)
+    # A transient retry failure should not discard an already completed analysis.
+    if status == "failed" and report.ai_status == "succeeded":
+        raise AppError(502, "REPORT_MODEL_FAILED", message)
+    report.ai_status = status
+    report.ai_message = message
+    report.payload = {**report.payload, "aiModel": model}
+    db.flush()
+    return report
+
+
 def _write_report(db: Session, run: TestRun) -> DataReport:
     existing = db.scalar(select(DataReport).where(DataReport.run_id == run.id))
     if existing is not None:
@@ -970,21 +995,12 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
             for item in results
         ],
     }
-    ai_status = "unavailable"
-    ai_message = AI_MESSAGE
-    from app.core.config import get_settings
-
-    settings = get_settings()
-    if settings.llm_api_key:
-        from app.modules.ai.llm_provider import apply_triage
-
-        ai_status, ai_message = apply_triage(
-            payload,
-            base_url=settings.llm_base_url,
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
-        )
-    else:
+    try:
+        ai_status, ai_message, model = _model_report(db, payload)
+        payload["aiModel"] = model
+    except AppError as exc:
+        if exc.code != "MODEL_NOT_CONFIGURED":
+            raise
         # 柴诗雨：Mock 研判。无真实模型密钥时，按 7 类内置 bug 规则输出归因，
         # 状态用 mock 区分于真实模型分析，结论自带来源标注。
         from app.modules.ai.mock_triage import MockTriageProvider

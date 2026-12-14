@@ -225,6 +225,23 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         body = client.get(f"/api/v1/runs/{run_id}/report")
         assert body.status_code == 200
         assert body.json()["data"]["data"]["passRate"] is not None
+        from app.models.system_setting import SystemSetting
+
+        db_session.merge(SystemSetting(key="llm.apiKey", value="test-only-key"))
+        db_session.merge(SystemSetting(key="llm.model", value="report-test-model"))
+        db_session.commit()
+
+        def model_analysis(payload, *, base_url, model, api_key):
+            assert payload["runId"] == str(run_id)
+            assert model == "report-test-model"
+            assert api_key == "test-only-key"
+            return "succeeded", "执行结论\n失败归因\n修复优先级\n复测方案"
+
+        monkeypatch.setattr("app.modules.ai.llm_provider.apply_triage", model_analysis)
+        analysis = client.post(f"/api/v1/runs/{run_id}/report/analysis")
+        assert analysis.status_code == 200, analysis.text
+        assert analysis.json()["data"]["aiStatus"] == "succeeded"
+        assert analysis.json()["data"]["data"]["aiModel"] == "report-test-model"
         from datetime import datetime
 
         from app.modules.testing.artifacts import ArtifactStore

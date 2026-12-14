@@ -30,6 +30,7 @@ from app.modules.testing.service import (
     reject_version,
     report_for_run,
     report_payload,
+    regenerate_report_analysis,
     run_payload,
     submit_review,
     version_payload,
@@ -345,6 +346,15 @@ def cancel(
 ) -> dict[str, object]:
     run = cancel_run(db, user, run_id, client_ip(request, settings))
     return success(run_payload(db, run), "已请求取消")
+
+
+@router.post("/runs/{run_id}/report/analysis")
+def rerun_report_analysis(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    return success(report_payload(regenerate_report_analysis(db, user, run_id)))
 
 
 @router.get("/runs/{run_id}/report")

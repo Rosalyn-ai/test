@@ -118,6 +118,7 @@ export interface ReportItem {
   createdAt: string;
   data: {
     status: string;
+    aiModel?: string | null;
     totalCount: number;
     executedCount: number;
     passedCount: number;
@@ -222,6 +223,10 @@ export function cancelRun(runId: string) {
 
 export function getReport(runId: string) {
   return unwrap<ReportItem>(http.get(`/runs/${runId}/report`));
+}
+
+export function regenerateReportAnalysis(runId: string) {
+  return unwrap<ReportItem>(http.post(`/runs/${runId}/report/analysis`, {}, { timeout: 45000 }));
 }
 
 export function listReports(projectId: string) {
