@@ -458,7 +458,7 @@ export function createSuite(projectId: string, body: { name: string; caseIds: st
   return unwrap<{ id: string; name: string; isRegression: boolean }>(http.post(`/projects/${projectId}/suites`, body));
 }
 
-export async function downloadReport(runId: string, format: "html" | "json") {
+export async function downloadReport(runId: string, format: "html" | "json" | "pdf" | "png") {
   const response = await fetch(`/api/v1/runs/${runId}/report/export?format=${format}`, { credentials: "include" });
   if (!response.ok) {
     let message = "导出失败";
@@ -474,7 +474,14 @@ export async function downloadReport(runId: string, format: "html" | "json") {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `zhitest-report-${runId.slice(0, 8)}.${format === "html" ? "html" : "json"}`;
+  link.download = `zhitest-report-${runId.slice(0, 8)}.${format}`;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+/** US-09.4 生成报告只读分享链接。 */
+export function createReportShare(runId: string, ttlSeconds = 7 * 24 * 3600) {
+  return unwrap<{ token: string; url: string; expiresAt: number; runId: string }>(
+    http.post(`/runs/${runId}/report/share`, { ttlSeconds }),
+  );
 }
