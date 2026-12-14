@@ -60,7 +60,7 @@ def parse_github_url(url: str) -> dict[str, str]:
         raise AppError(422, "VALIDATION_ERROR", "只支持 github.com 的仓库网址")
     return {
         "owner": match.group("owner"),
-        "repo": match.group("repo"),
+        "repo": match.group("repo").removesuffix(".git"),
         "ref": match.group("ref") or "",
         "path": (match.group("path") or "").lstrip("/"),
     }
