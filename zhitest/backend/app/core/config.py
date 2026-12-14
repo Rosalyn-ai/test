@@ -62,4 +62,23 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    # 应用管理员在数据库中保存的运行时覆盖项（见 modules/system_settings）。
+    for field, value in _RUNTIME_OVERRIDES.items():
+        if hasattr(settings, field):
+            setattr(settings, field, value)
+    return settings
+
+
+# 运行时配置覆盖：由系统配置模块写入，清缓存后下一次 get_settings() 即返回新值。
+_RUNTIME_OVERRIDES: dict[str, object] = {}
+
+
+def set_runtime_overrides(overrides: dict[str, object]) -> None:
+    _RUNTIME_OVERRIDES.clear()
+    _RUNTIME_OVERRIDES.update(overrides)
+    get_settings.cache_clear()
+
+
+def runtime_override_fields() -> list[str]:
+    return sorted(_RUNTIME_OVERRIDES)

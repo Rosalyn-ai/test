@@ -10,6 +10,7 @@ from app.api.v1 import (
     health,
     platform,
     projects,
+    settings,
     site,
     testing,
 )
@@ -24,5 +25,6 @@ api_router.include_router(github.router, tags=["github"])
 api_router.include_router(site.router, tags=["site"])
 api_router.include_router(analysis.router, tags=["analysis"])
 api_router.include_router(evidence.router, tags=["evidence"])
+api_router.include_router(settings.router, prefix="/settings", tags=["settings"])
 api_router.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
