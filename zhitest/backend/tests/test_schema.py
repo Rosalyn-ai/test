@@ -17,7 +17,8 @@ def test_phase1_tables_registered() -> None:
         "run_results",
         "data_reports",
         "source_snapshots",
-        "run_artifacts",
+        "run_evidence_archive",
+        "system_settings",
         "project_environments",
         "project_members",
         "suites",
@@ -27,4 +28,6 @@ def test_phase1_tables_registered() -> None:
         "defect_candidates",
         "schedules",
         "schedule_events",
+        # Sprint4 US-08.4：执行证据归档
+        "run_artifacts",
     }

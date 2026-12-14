@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.clock import utcnow
 from app.core.errors import AppError
-from app.models.testing import DataReport, RunArtifact, RunResult
+from app.models.testing import DataReport, ArchivedRunEvidence, RunResult
 
 
 class ArtifactStore:
@@ -17,23 +17,23 @@ class ArtifactStore:
 
     def archive(self, db: Session, run_id: UUID, payload: dict, expires_at: datetime) -> None:
         db.execute(
-            insert(RunArtifact)
+            insert(ArchivedRunEvidence)
             .values(run_id=run_id, payload=payload, expires_at=expires_at)
-            .on_conflict_do_nothing(index_elements=[RunArtifact.run_id])
+            .on_conflict_do_nothing(index_elements=[ArchivedRunEvidence.run_id])
         )
 
     def read(self, db: Session, report: DataReport) -> dict:
         deadline = report.payload.get("evidenceExpiresAt")
         if deadline and datetime.fromisoformat(deadline) <= utcnow():
             raise AppError(410, "EVIDENCE_EXPIRED", "测试证据已超过 180 天保留期")
-        artifact = db.get(RunArtifact, report.run_id)
+        artifact = db.get(ArchivedRunEvidence, report.run_id)
         if artifact is None:
             raise AppError(404, "EVIDENCE_NOT_FOUND", "此执行任务没有归档证据")
         return artifact.payload
 
     def cleanup(self, db: Session, now: datetime) -> int:
         run_ids = list(db.scalars(
-            delete(RunArtifact).where(RunArtifact.expires_at <= now).returning(RunArtifact.run_id)
+            delete(ArchivedRunEvidence).where(ArchivedRunEvidence.expires_at <= now).returning(ArchivedRunEvidence.run_id)
         ))
         if not run_ids:
             return 0

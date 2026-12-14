@@ -96,7 +96,11 @@ def _get_json(client: httpx.Client, path: str) -> dict[str, Any]:
     except httpx.HTTPError as exc:
         raise AppError(502, "UPSTREAM_ERROR", f"访问 GitHub 失败：{type(exc).__name__}") from exc
     _check_response(response)
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as exc:
+        # 代理/网关有时返回 HTML 错误页，不能把 JSONDecodeError 直接抛给接口层。
+        raise AppError(502, "UPSTREAM_ERROR", "GitHub API 返回非 JSON 内容") from exc
 
 
 def repo_meta(owner: str, repo: str) -> dict[str, Any]:

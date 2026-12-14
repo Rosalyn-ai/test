@@ -11,13 +11,13 @@ depends_on = None
 
 def upgrade() -> None:
     op.create_table(
-        "run_artifacts",
+        "run_evidence_archive",
         sa.Column("run_id", sa.Uuid(), sa.ForeignKey("test_runs.id", ondelete="CASCADE"), primary_key=True),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("payload", sa.JSON(), nullable=False),
     )
-    op.create_index("ix_run_artifacts_expires_at", "run_artifacts", ["expires_at"])
+    op.create_index("ix_run_evidence_archive_expires_at", "run_evidence_archive", ["expires_at"])
 
 
 def downgrade() -> None:
-    op.drop_table("run_artifacts")
+    op.drop_table("run_evidence_archive")

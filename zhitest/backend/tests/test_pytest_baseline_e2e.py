@@ -229,9 +229,16 @@ def test_edit_confirmed_requires_revalidation(client: TestClient, db_session: Se
     assert client.post(f"/api/v1/case-versions/{version_id}/approve").status_code == 200
     assert _status(client, version_id) == "confirmed"
 
+    # US-03.2：只改名称属非可执行内容，不会产生新版本；
+    # 要触发"重新审核"必须改可执行内容，这里追加一条断言。
+    detail = client.get(f"/api/v1/case-versions/{version_id}")
+    assert detail.status_code == 200, detail.text
+    changed_assertions = list(detail.json()["data"]["assertions"]) + [
+        {"type": "statusCode", "expected": 201}
+    ]
     edited = client.post(
         f"/api/v1/case-versions/{version_id}/edit",
-        json={"name": "修改后需重新审核"},
+        json={"assertions": changed_assertions},
     )
     assert edited.status_code == 200, edited.text
     data = edited.json()["data"]

@@ -84,6 +84,10 @@ async def lifespan(_app: FastAPI):
         from app.modules.seed import seed_default_project
 
         seed_default_project(settings)
+    # 装载数据库中保存的系统配置覆盖，使其在运行时生效
+    from app.modules.system_settings.service import load_on_startup
+
+    load_on_startup()
     yield
 
 

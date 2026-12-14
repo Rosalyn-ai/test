@@ -49,6 +49,7 @@ def prepare_run(
     versions: list[TestCaseVersion] | None,
     suite_id: uuid.UUID | None,
     idempotency_key: str | None,
+    coverage_endpoint: str | None = None,
 ) -> TestRun:
     project = get_owned_project(db, user, project_id)
     db.refresh(project, with_for_update=True)
@@ -70,6 +71,7 @@ def prepare_run(
         ip=ip,
         suite_id=suite_id,
         base_url=base_url,
+        coverage_endpoint=coverage_endpoint,
     )
     if idempotency_key:
         run.idempotency_key = idempotency_key[:128]

@@ -468,10 +468,26 @@ def export_report(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
+    """US-09.4 报告导出：json / html / pdf / png。"""
     report = report_for_run(db, user, run_id)
+    envelope = report_payload(report)
     if format == "html":
         return HTMLResponse(report_html(report.payload))
-    return success(report_payload(report))
+    if format in {"pdf", "png"}:
+        from app.modules.report_export import render_pdf, render_png
+
+        if format == "pdf":
+            return Response(
+                content=render_pdf(envelope),
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="zhitest-report-{str(run_id)[:8]}.pdf"'},
+            )
+        return Response(
+            content=render_png(envelope),
+            media_type="image/png",
+            headers={"Content-Disposition": f'attachment; filename="zhitest-report-{str(run_id)[:8]}.png"'},
+        )
+    return success(envelope)
 
 
 @router.post("/projects/{project_id}/target-check")
