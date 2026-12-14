@@ -56,20 +56,22 @@ def save_settings(
     settings: Settings = Depends(get_settings),
     admin: User = Depends(require_admin),
 ) -> dict[str, Any]:
-    changed = sorted(set(payload.changes))
     try:
-        items = update_values(db, payload.changes, admin.id)
+        items, changed = update_values(db, payload.changes, admin.id)
     except ValueError as exc:
         raise AppError(422, "VALIDATION_ERROR", str(exc)) from exc
-    write_audit(
-        db,
-        action="settings.update",
-        actor_id=admin.id,
-        resource_type="system_setting",
-        resource_id=",".join(changed) or None,
-        detail={"keys": changed},
-        ip=client_ip(request, settings),
-    )
+    # 只记录真正写入或删除的配置项：KEEP_SECRET 占位符不算变更，空变更不写审计。
+    # resource_id 是 String(64)，多个 key 拼接会超长，完整列表放在 detail.keys。
+    if changed:
+        write_audit(
+            db,
+            action="settings.update",
+            actor_id=admin.id,
+            resource_type="system_setting",
+            resource_id=changed[0] if len(changed) == 1 else "multiple",
+            detail={"keys": changed},
+            ip=client_ip(request, settings),
+        )
     return success({"items": items, "overview": _overview(db, admin, settings)}, "配置已保存并生效")
 
 
