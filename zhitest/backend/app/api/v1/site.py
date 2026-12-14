@@ -12,6 +12,7 @@ from app.api.deps import client_ip, get_current_user, get_db
 from app.core.config import Settings, get_settings
 from app.core.responses import success
 from app.models.user import User
+from app.modules.ai.detection import assess_detection
 from app.modules.platform.service import get_owned_project
 from app.modules.site import service as site_service
 from app.modules.testing.service import create_generation_task
@@ -36,8 +37,10 @@ def site_detect(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    get_owned_project(db, user, project_id)
-    return success(site_service.detect_site(body.url), "网站检测完成")
+    project = get_owned_project(db, user, project_id)
+    result = site_service.detect_site(body.url)
+    result["analysis"] = assess_detection(db, result, source="site", execution_base_url=project.base_url)
+    return success(result, "网站检测完成")
 
 
 @router.post("/projects/{project_id}/site/import")

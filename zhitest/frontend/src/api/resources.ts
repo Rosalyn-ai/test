@@ -268,6 +268,12 @@ export interface GithubCandidate {
   openapi?: string;
 }
 
+export interface DetectionAnalysis {
+  status: "succeeded" | "failed" | "not_configured";
+  message: string;
+  model?: string;
+}
+
 export interface GithubDetection {
   url: string;
   repo: { fullName: string; description: string; language: string; defaultBranch: string; htmlUrl: string };
@@ -275,10 +281,11 @@ export interface GithubDetection {
   fileCount: number;
   frameworks: string[];
   specCandidates: GithubCandidate[];
+  analysis?: DetectionAnalysis;
 }
 
 export function detectGithubProject(projectId: string, url: string) {
-  return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }));
+  return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }, { timeout: 120000 }));
 }
 
 export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean) {
@@ -322,6 +329,7 @@ export interface SiteDetection {
   securityHeaders: SiteSecurityHeader[];
   probeResults: SiteProbeResult[];
   specCandidates: SiteCandidate[];
+  analysis?: DetectionAnalysis;
 }
 
 export interface SiteScanSummary {
@@ -336,7 +344,7 @@ export interface SiteScanSummary {
 }
 
 export function detectSite(projectId: string, url: string) {
-  return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 60000 }));
+  return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 120000 }));
 }
 
 export function importSiteSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean) {

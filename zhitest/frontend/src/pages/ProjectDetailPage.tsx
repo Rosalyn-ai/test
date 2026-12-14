@@ -18,11 +18,25 @@ import {
   loadDemoContract,
   previewOpenApi,
   previewOpenApiUrl,
+  type DetectionAnalysis,
   type GithubDetection,
   type SiteDetection,
 } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { RUN_LABEL, formatTime } from "../utils/format";
+
+function DetectionAnalysisAlert({ analysis }: { analysis?: DetectionAnalysis }) {
+  if (!analysis) return null;
+  const succeeded = analysis.status === "succeeded";
+  return (
+    <Alert
+      type={succeeded ? "info" : "warning"}
+      showIcon
+      message={succeeded ? `模型研判 · ${analysis.model}` : "模型研判暂不可用"}
+      description={<span style={{ whiteSpace: "pre-wrap" }}>{analysis.message}</span>}
+    />
+  );
+}
 
 function formatOpenApiPreview(data: Awaited<ReturnType<typeof previewOpenApi>>["data"]) {
   const lines = data.endpoints.map(({ method, path }) => `${method} ${path}`);
@@ -275,6 +289,7 @@ export function ProjectDetailPage() {
                   : `框架指纹：${githubResult.frameworks.join("、")}`
               }
             />
+            <DetectionAnalysisAlert analysis={githubResult.analysis} />
             {githubResult.specCandidates.length === 0 ? (
               <Alert
                 type="warning"
@@ -388,6 +403,7 @@ export function ProjectDetailPage() {
                 </Descriptions.Item>
               </Descriptions>
             </Card>
+            <DetectionAnalysisAlert analysis={siteResult.analysis} />
             {siteResult.specCandidates.filter((item) => item.parseOk).length === 0 ? (
               <Alert
                 type="warning"

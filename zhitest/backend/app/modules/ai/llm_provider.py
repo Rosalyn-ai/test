@@ -43,6 +43,15 @@ TRIAGE_SYSTEM = (
     "不要输出密钥、完整请求或响应正文。"
 )
 
+DETECTION_SYSTEM = (
+    "你是功能测试准备助手。用简体中文分三段输出：可测范围、优先验证项、缺失材料。"
+    "只使用提供的检测摘要，区分已观测事实和待验证建议。一次 HTTP 响应只代表该次请求。"
+    "契约可解析不代表服务已部署或接口可达。没有契约时建议准备 OpenAPI 文档，"
+    "可提出普通页面可达性和内容检查，不得猜测接口、参数、返回值或产品缺陷。"
+    "如果执行目标是 GitHub 仓库 URL，提示配置实际部署的 API Base URL。"
+    "仅提供功能测试建议，不推断漏洞，不提供攻击步骤。"
+)
+
 SCHEMA_EXAMPLE = {
     "cases": [
         {
@@ -125,6 +134,15 @@ class LLMGenerationProvider:
             max_tokens=TRIAGE_MAX_TOKENS,
         )
         return bound_model_text(content)
+
+    def assess_detection(self, facts: dict[str, Any]) -> str:
+        content = self._chat(
+            DETECTION_SYSTEM,
+            json.dumps(facts, ensure_ascii=False),
+            json_mode=False,
+            max_tokens=1200,
+        )
+        return bound_model_text(redact_secrets(content, secret=self._api_key), limit=3000)
 
     def _chat(self, system: str, user: str, *, json_mode: bool, max_tokens: int | None = None) -> str:
         url = self.base_url + "/chat/completions"
