@@ -455,7 +455,7 @@ export function removeMember(projectId: string, memberId: string) {
   return unwrap<{ deleted: boolean }>(http.delete(`/projects/${projectId}/members/${memberId}`));
 }
 
-export function batchReview(projectId: string, action: "approve" | "reject", versionIds: string[], reason?: string) {
+export function batchReview(projectId: string, action: "submit_and_approve" | "approve" | "reject", versionIds: string[], reason?: string) {
   return unwrap<{ count: number }>(http.post(`/projects/${projectId}/reviews/batch`, { action, versionIds, reason }));
 }
 

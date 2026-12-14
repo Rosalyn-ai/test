@@ -368,7 +368,8 @@ def _enforce_pytest_baseline(
     )
     if decision["allowed"]:
         return
-    db.commit()
+    if not db.in_nested_transaction():
+        db.commit()
     raise AppError(
         422,
         "VALIDATION_ERROR",

@@ -28,11 +28,13 @@ export function ReviewPage() {
   const [reason, setReason] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const [batchApproveOpen, setBatchApproveOpen] = useState(false);
   const [batchRejectOpen, setBatchRejectOpen] = useState(false);
   const [batchReason, setBatchReason] = useState("");
 
   useEffect(() => {
     setSelected([]);
+    setBatchApproveOpen(false);
   }, [tab, projectId]);
 
   const query = useQuery({
@@ -70,10 +72,12 @@ export function ReviewPage() {
   });
 
   const batch = useMutation({
-    mutationFn: (action: "approve" | "reject") => batchReview(projectId ?? "", action, selected, batchReason),
+    mutationFn: (action: "submit_and_approve" | "approve" | "reject") =>
+      batchReview(projectId ?? "", action, selected, batchReason),
     onSuccess: async (envelope) => {
       setMessage(null);
       setSelected([]);
+      setBatchApproveOpen(false);
       setBatchRejectOpen(false);
       setBatchReason("");
       setCurrent(null);
@@ -101,16 +105,25 @@ export function ReviewPage() {
       </Typography.Title>
       <Alert type="info" showIcon message="生成结果先进入草稿。通过后才能执行。修改已确认内容会生成新版本并回到待审核。驳回必须填写原因。" />
       {query.isError ? <Alert type="error" showIcon message={errorText(query.error)} /> : null}
-      {message && !rejectOpen && !batchRejectOpen ? <Alert type={message.startsWith("已处理") ? "success" : "error"} showIcon message={message} /> : null}
+      {message && !rejectOpen && !batchRejectOpen && !batchApproveOpen ? <Alert type={message.startsWith("已处理") ? "success" : "error"} showIcon message={message} /> : null}
       <Tabs activeKey={tab} items={TABS} onChange={setTab} />
-      {tab === "pending_review" ? (
+      {tab === "draft" || tab === "pending_review" ? (
         <Space>
-          <Button type="primary" disabled={selected.length === 0} loading={batch.isPending} onClick={() => batch.mutate("approve")}>
-            批量通过
+          <Button type="primary" disabled={selected.length === 0} loading={batch.isPending} onClick={() => {
+            if (tab === "draft") {
+              setMessage(null);
+              setBatchApproveOpen(true);
+            } else {
+              batch.mutate("approve");
+            }
+          }}>
+            {tab === "draft" ? "批量审核通过" : "批量通过"}
           </Button>
-          <Button danger disabled={selected.length === 0} onClick={() => setBatchRejectOpen(true)}>
-            批量驳回
-          </Button>
+          {tab === "pending_review" && (
+            <Button danger disabled={selected.length === 0 || batch.isPending} onClick={() => setBatchRejectOpen(true)}>
+              批量驳回
+            </Button>
+          )}
           <Typography.Text type="secondary">已选 {selected.length} 条</Typography.Text>
         </Space>
       ) : null}
@@ -120,7 +133,7 @@ export function ReviewPage() {
         dataSource={query.data ?? []}
         locale={{ emptyText: "这一栏没有用例" }}
         rowSelection={
-          tab === "pending_review"
+          tab === "draft" || tab === "pending_review"
             ? { selectedRowKeys: selected, onChange: (keys) => setSelected(keys.map(String)) }
             : undefined
         }
@@ -224,6 +237,18 @@ export function ReviewPage() {
       >
         <Input.TextArea value={reason} onChange={(event) => setReason(event.target.value)} placeholder="必填" rows={4} />
         {message && rejectOpen ? <Alert style={{ marginTop: 12 }} type="error" message={message} /> : null}
+      </Modal>
+      <Modal
+        title="批量审核通过"
+        open={batchApproveOpen}
+        onCancel={() => setBatchApproveOpen(false)}
+        onOk={() => batch.mutate("submit_and_approve")}
+        okText="确认通过"
+        confirmLoading={batch.isPending}
+        okButtonProps={{ disabled: selected.length === 0 || batch.isPending }}
+      >
+        <Typography.Paragraph>将提交并通过选中的 {selected.length} 条草稿。审核通过后，用例将进入「已确认」。</Typography.Paragraph>
+        {message && batchApproveOpen ? <Alert type="error" showIcon message={message} /> : null}
       </Modal>
       <Modal
         title="批量驳回"
