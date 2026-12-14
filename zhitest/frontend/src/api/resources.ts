@@ -46,6 +46,7 @@ export interface GenerationTask {
   status: string;
   provider: string;
   model?: string | null;
+  hasDetectionGuidance?: boolean;
   targetCount: number;
   succeededCount: number;
   failedCount: number;
@@ -177,8 +178,8 @@ export function listEndpoints(projectId: string) {
   return unwrap<{ items: EndpointItem[] }>(http.get(`/projects/${projectId}/endpoints`));
 }
 
-export function createGeneration(projectId: string) {
-  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`));
+export function createGeneration(projectId: string, detectionGuidance?: string) {
+  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`, { detectionGuidance }));
 }
 
 export function getGeneration(taskId: string) {
@@ -288,9 +289,9 @@ export function detectGithubProject(projectId: string, url: string) {
   return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }, { timeout: 120000 }));
 }
 
-export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean) {
+export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, detectionGuidance?: string) {
   return unwrap<{ saved: number; disabled: number; generationTaskId?: string }>(
-    http.post(`/projects/${projectId}/github/import`, { url, specPath, autoGenerate }),
+    http.post(`/projects/${projectId}/github/import`, { url, specPath, autoGenerate, detectionGuidance }),
   );
 }
 
@@ -347,9 +348,11 @@ export function detectSite(projectId: string, url: string) {
   return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 120000 }));
 }
 
-export function importSiteSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean) {
+export function importSiteSpec(
+  projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean, detectionGuidance?: string,
+) {
   return unwrap<{ saved: number; disabled: number; generationTaskId?: string; scan: SiteScanSummary; baseUrlUpdated: boolean }>(
-    http.post(`/projects/${projectId}/site/import`, { url, specPath, autoGenerate, updateBaseUrl }, { timeout: 60000 }),
+    http.post(`/projects/${projectId}/site/import`, { url, specPath, autoGenerate, updateBaseUrl, detectionGuidance }, { timeout: 60000 }),
   );
 }
 

@@ -24,7 +24,6 @@ from app.models.testing import (
 )
 from app.models.user import User
 from app.modules.ai.demo_contract import DEMO_CONTRACT
-from app.modules.ai.mock_provider import MockGenerationProvider
 from app.modules.audit.service import write_audit
 from app.modules.projects.service import get_owned_project
 
@@ -123,7 +122,9 @@ def list_endpoints(db: Session, user: User, project_id: uuid.UUID) -> list[ApiEn
     )
 
 
-def create_generation_task(db: Session, user: User, project_id: uuid.UUID, ip: str | None) -> GenerationTask:
+def create_generation_task(
+    db: Session, user: User, project_id: uuid.UUID, ip: str | None, *, detection_guidance: str | None = None
+) -> GenerationTask:
     project = get_owned_project(db, user, project_id)
     endpoints = list(
         db.scalars(
@@ -132,14 +133,17 @@ def create_generation_task(db: Session, user: User, project_id: uuid.UUID, ip: s
     )
     if not endpoints:
         raise AppError(422, "VALIDATION_ERROR", "项目还没有接口契约，无法生成用例")
-    from app.modules.ai.llm_provider import intended_generation
+    from app.modules.ai.llm_provider import provider_from_settings, redact_secrets
 
-    provider_name, model_name = intended_generation()
+    provider = provider_from_settings(db)
+    provider_name, model_name = provider.name, getattr(provider, "model", None)
+    guidance = redact_secrets(detection_guidance or "").strip() or None
     task = GenerationTask(
         project_id=project.id,
         status="queued",
         provider=provider_name,
         model_name=model_name,
+        detection_guidance=guidance,
         created_by=user.id,
         created_at=datetime.now(timezone.utc),
     )
@@ -167,6 +171,7 @@ def generation_payload(db: Session, task: GenerationTask) -> dict[str, object]:
         "status": task.status,
         "provider": task.provider,
         "model": task.model_name,
+        "hasDetectionGuidance": bool(task.detection_guidance),
         "targetCount": len(targets),
         "succeededCount": sum(1 for item in targets if item.status == "succeeded"),
         "failedCount": sum(1 for item in targets if item.status == "failed"),
@@ -1036,6 +1041,8 @@ def validate_generated_case(case: dict[str, Any], contract: dict[str, Any]) -> N
     method = str(case.get("method") or "")
     if method not in METHODS:
         raise ValueError(f"用例「{name}」: 无效请求方法 {method!r}")
+    if contract.get("method") and method != str(contract["method"]).upper():
+        raise ValueError(f"用例「{name}」: 请求方法 {method!r} 与契约不一致")
     assertions = case.get("assertions")
     if not isinstance(assertions, list) or not assertions:
         raise ValueError(f"用例「{name}」: 无断言用例")
@@ -1074,11 +1081,11 @@ def partition_generated_cases(
     return accepted, errors
 
 
-def process_generation_task(db: Session, task_id: uuid.UUID, provider: MockGenerationProvider | None = None) -> None:
-    if provider is None:
-        from app.modules.ai.llm_provider import provider_from_settings
+def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = None) -> None:
+    from app.modules.ai.llm_provider import LLMGenerationProvider, provider_from_settings
 
-        provider = provider_from_settings()
+    if provider is None:
+        provider = provider_from_settings(db)
     task = db.get(GenerationTask, task_id)
     if task is None:
         return
@@ -1107,7 +1114,10 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: MockGener
             target.attempts += 1
             db.commit()
             try:
-                drafted = provider.generate(project_name=project.name, contract=endpoint.contract)
+                generation_options = {}
+                if isinstance(provider, LLMGenerationProvider) and task.detection_guidance:
+                    generation_options["detection_guidance"] = task.detection_guidance
+                drafted = provider.generate(project_name=project.name, contract=endpoint.contract, **generation_options)
                 accepted, errors = partition_generated_cases(list(drafted or []), endpoint.contract)
                 if not accepted:
                     raise ValueError("；".join(errors) if errors else "生成结果为空")

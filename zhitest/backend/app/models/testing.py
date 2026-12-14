@@ -43,6 +43,7 @@ class GenerationTask(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock", server_default="mock")
     model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detection_guidance: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

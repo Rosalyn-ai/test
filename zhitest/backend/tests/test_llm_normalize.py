@@ -310,6 +310,45 @@ def test_worker_keeps_valid_cases_and_records_provider(client: TestClient, db_se
     assert all(item["assertions"][0]["type"] == "statusCode" for item in cases)
 
 
+def test_worker_uses_saved_detection_guidance(client: TestClient, db_session: Session) -> None:
+    project_id = _project(client)
+    assert client.post(f"/api/v1/projects/{project_id}/contract/demo").status_code == 200
+    guidance = "优先验证列表查询的响应结构"
+    created = client.post(f"/api/v1/projects/{project_id}/generation-tasks", json={"detectionGuidance": guidance})
+    assert created.status_code == 202, created.text
+    assert created.json()["data"]["hasDetectionGuidance"] is True
+    task_id = uuid.UUID(created.json()["data"]["id"])
+    prompts = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompt = json.loads(body["messages"][1]["content"])
+        prompts.append(prompt)
+        contract = prompt["contract"]
+        valid = {
+            "name": "契约功能检查",
+            "method": contract["method"],
+            "relativePath": contract["path"],
+            "assertions": [{"type": "statusCode", "expected": 200}],
+        }
+        different = {**valid, "method": "DELETE" if contract["method"] != "DELETE" else "GET"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [valid, different]})}}]})
+
+    provider = LLMGenerationProvider(
+        base_url="https://model.invalid", model="test-model", api_key="test-key", transport=httpx.MockTransport(reply),
+    )
+    process_generation_task(db_session, task_id, provider=provider)
+
+    task = client.get(f"/api/v1/generation-tasks/{task_id}").json()["data"]
+    assert task["status"] == "succeeded"
+    assert task["provider"] == "llm"
+    assert len(prompts) == task["targetCount"]
+    assert all(prompt["detectionGuidance"] == guidance for prompt in prompts)
+    assert all("请求方法" in target["error"] for target in task["targets"])
+    cases = client.get(f"/api/v1/projects/{project_id}/cases", params={"reviewStatus": "draft"}).json()["data"]["items"]
+    assert len(cases) == len(prompts)
+
+
 def test_all_invalid_cases_fail_the_target_with_case_errors(client: TestClient, db_session: Session) -> None:
     project_id = _project(client)
     client.post(f"/api/v1/projects/{project_id}/contract/demo")

@@ -43,6 +43,10 @@ class RejectBody(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class GenerationBody(BaseModel):
+    detectionGuidance: str | None = Field(default=None, max_length=3000)
+
+
 class PytestValidateBody(BaseModel):
     code: str = Field(default="", max_length=100000)
     declaredVariables: list[str] = Field(default_factory=list)
@@ -125,11 +129,15 @@ def endpoints(
 def generate(
     project_id: uuid.UUID,
     request: Request,
+    body: GenerationBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    task = create_generation_task(db, user, project_id, client_ip(request, settings))
+    task = create_generation_task(
+        db, user, project_id, client_ip(request, settings),
+        detection_guidance=body.detectionGuidance if body else None,
+    )
     return success(generation_payload(db, task), "生成任务已入队")
 
 

@@ -28,6 +28,7 @@ class SiteImportBody(SiteUrlBody):
     specPath: str = Field(min_length=1, max_length=300)
     autoGenerate: bool = False
     updateBaseUrl: bool = False
+    detectionGuidance: str | None = Field(default=None, max_length=3000)
 
 
 @router.post("/projects/{project_id}/site/detect")
@@ -64,7 +65,9 @@ def site_import(
     )
     payload: dict[str, object] = dict(result)
     if body.autoGenerate:
-        task = create_generation_task(db, user, project_id, client_ip(request, settings))
+        task = create_generation_task(
+            db, user, project_id, client_ip(request, settings), detection_guidance=body.detectionGuidance
+        )
         payload["generationTaskId"] = str(task.id)
         db.commit()
         return success(payload, "接口已导入，用例生成任务已入队")
