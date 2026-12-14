@@ -13,6 +13,7 @@ from app.models.platform import (
     SuiteItem,
 )
 from app.models.project import Project
+from app.models.snapshot import ProjectSnapshot
 from app.models.session import UserSession
 from app.models.testing import (
     ApiEndpoint,
@@ -43,6 +44,7 @@ __all__ = [
     "GenerationTarget",
     "GenerationTask",
     "Project",
+    "ProjectSnapshot",
     "ReviewEvent",
     "RunResult",
     "TestCase",

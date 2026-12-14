@@ -29,6 +29,34 @@ export function getProject(id: string) {
   return unwrap<Project>(http.get(`/projects/${id}`));
 }
 
+export interface SnapshotFile {
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export interface ProjectSnapshot {
+  id: string;
+  digest: string;
+  originalName: string;
+  fileCount: number;
+  totalBytes: number;
+  compressedBytes: number;
+  tree: SnapshotFile[];
+  manifest?: { algorithm: string; digest: string; files: SnapshotFile[] };
+  createdAt: string | null;
+}
+
+export function listSnapshots(projectId: string) {
+  return unwrap<{ items: ProjectSnapshot[]; total: number }>(http.get(`/projects/${projectId}/snapshots`));
+}
+
+export function uploadSnapshot(projectId: string, file: File) {
+  const form = new FormData();
+  form.append("file", file);
+  return unwrap<ProjectSnapshot>(http.post(`/projects/${projectId}/snapshots`, form));
+}
+
 export function dashboardSummary() {
   return unwrap<DashboardSummary>(http.get("/dashboard/summary"));
 }

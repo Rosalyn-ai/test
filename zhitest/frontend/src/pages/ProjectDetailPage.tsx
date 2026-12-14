@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Card, Checkbox, Descriptions, Input, Space, Statistic, Tag, Typography } from "antd";
+import { Alert, Button, Card, Checkbox, Descriptions, Input, Space, Statistic, Tag, Typography, Upload } from "antd";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { errorText } from "../api/client";
@@ -14,10 +14,13 @@ import {
   importGithubSpec,
   importSiteSpec,
   listEndpoints,
+  listSnapshots,
   loadDemoContract,
   previewOpenApi,
   previewOpenApiUrl,
+  uploadSnapshot,
   type GithubDetection,
+  type ProjectSnapshot,
   type SiteDetection,
 } from "../api/resources";
 import { useUiStore } from "../stores/ui";
@@ -60,6 +63,7 @@ export function ProjectDetailPage() {
   const [siteResult, setSiteResult] = useState<SiteDetection | null>(null);
   const [siteBusy, setSiteBusy] = useState(false);
   const [updateBaseUrl, setUpdateBaseUrl] = useState(true);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const query = useQuery({
     queryKey: ["project", projectId],
     queryFn: async () => (await getProject(projectId)).data,
@@ -96,6 +100,19 @@ export function ProjectDetailPage() {
       setTaskId(envelope.data.id);
     },
     onError: (error: unknown) => setActionError(errorText(error)),
+  });
+  const snapshots = useQuery({
+    queryKey: ["snapshots", projectId],
+    queryFn: async () => (await listSnapshots(projectId)).data.items,
+    enabled: projectId.length > 0,
+  });
+  const uploadSnap = useMutation({
+    mutationFn: (file: File) => uploadSnapshot(projectId, file),
+    onSuccess: async () => {
+      setSnapshotError(null);
+      await queryClient.invalidateQueries({ queryKey: ["snapshots", projectId] });
+    },
+    onError: (error: unknown) => setSnapshotError(errorText(error)),
   });
 
   useEffect(() => {
@@ -159,6 +176,53 @@ export function ProjectDetailPage() {
           检查执行目标
         </Button>
       </Space>
+      <Card title="代码快照（ZIP）">
+        <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
+          上传源代码 ZIP，经安全校验（路径穿越 / 软链接 / 加密 / 压缩炸弹 / 数量与大小限制）后生成不可变快照，
+          内容以 SHA-256 寻址，相同内容自动复用。
+        </Typography.Paragraph>
+        <Upload
+          accept=".zip,application/zip"
+          showUploadList={false}
+          beforeUpload={(file) => {
+            uploadSnap.mutate(file as File);
+            return false;
+          }}
+        >
+          <Button loading={uploadSnap.isPending}>上传 ZIP 生成快照</Button>
+        </Upload>
+        {snapshotError ? (
+          <Alert type="error" showIcon message="快照失败" description={snapshotError} style={{ marginTop: 12 }} />
+        ) : null}
+        <div style={{ marginTop: 12 }}>
+          {(snapshots.data ?? []).length === 0 ? (
+            <Typography.Text type="secondary">暂无快照</Typography.Text>
+          ) : (
+            (snapshots.data ?? []).map((snap: ProjectSnapshot) => (
+              <Card key={snap.id} size="small" style={{ marginBottom: 8 }} title={snap.originalName}>
+                <Space direction="vertical" size={2} style={{ width: "100%" }}>
+                  <Typography.Text code copyable style={{ fontSize: 12 }}>
+                    {snap.digest}
+                  </Typography.Text>
+                  <Typography.Text type="secondary">
+                    {snap.fileCount} 个文件 · {(snap.totalBytes / 1024).toFixed(1)} KiB · {formatTime(snap.createdAt)}
+                  </Typography.Text>
+                  <details>
+                    <summary style={{ cursor: "pointer" }}>文件清单（{snap.tree.length}）</summary>
+                    <div style={{ marginTop: 6, maxHeight: 180, overflow: "auto" }}>
+                      {snap.tree.map((item) => (
+                        <div key={item.path} style={{ fontSize: 12, fontFamily: "monospace" }}>
+                          {item.path} <Typography.Text type="secondary">({item.size} B)</Typography.Text>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                </Space>
+              </Card>
+            ))
+          )}
+        </div>
+      </Card>
       <Card title="OpenAPI 3.x / Swagger 2.0">
         <Space.Compact block style={{ marginBottom: 12 }}>
           <Input
