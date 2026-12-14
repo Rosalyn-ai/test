@@ -1,0 +1,149 @@
+"""系统配置的读写与运行时生效。
+
+设计要点：
+- 数据库只保存相对默认值的"覆盖项"；没有记录时用 Settings（环境变量 / 代码默认值）。
+- 密钥类配置脱敏返回，前端回传 KEEP_SECRET 表示"不修改"。
+- 写入后刷新进程内覆盖并清掉 get_settings() 的 lru_cache，
+  这样所有通过 get_settings() 读取配置的使用点（白名单、模型、会话时长）立即生效。
+- 启动时从数据库装载覆盖项，重启后配置仍然有效。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.system_setting import SystemSetting
+from app.modules.system_settings.registry import (
+    BY_KEY,
+    SPECS,
+    coerce,
+    validate_constraints,
+)
+
+logger = logging.getLogger("zhitest.settings")
+
+KEEP_SECRET = "__KEEP__"
+
+
+def _default_value(field: str) -> Any:
+    settings = get_settings()
+    return getattr(settings, field)
+
+
+def _overrides(db: Session) -> dict[str, Any]:
+    rows = db.scalars(select(SystemSetting)).all()
+    return {row.key: row.value for row in rows if row.key in BY_KEY}
+
+
+def _mask(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if not text:
+        return ""
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}{'*' * 8}{text[-4:]}"
+
+
+def get_all(db: Session) -> list[dict[str, Any]]:
+    """返回全部可配置项（含当前生效值、来源、是否覆盖）。"""
+    overrides = _overrides(db)
+    result: list[dict[str, Any]] = []
+    for spec in SPECS:
+        default = _default_value(spec.field)
+        if spec.key in overrides:
+            effective = overrides[spec.key]
+            source = "database"
+            customized = True
+        else:
+            effective = default
+            source = "environment"
+            customized = False
+        display = _mask(effective) if spec.secret else effective
+        result.append(
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "group": spec.group,
+                "description": spec.description,
+                "type": spec.value_type,
+                "secret": spec.secret,
+                "requiresRestart": spec.requires_restart,
+                "value": display,
+                "defaultValue": _mask(default) if spec.secret else default,
+                "source": source,
+                "customized": customized,
+            }
+        )
+    return result
+
+
+def update_values(db: Session, changes: dict[str, Any], actor_id: Any) -> list[dict[str, Any]]:
+    """校验并写入配置覆盖项，返回更新后的配置清单。
+
+    密钥项回传 KEEP_SECRET 时保持原值不变；回传空串表示清空并回退默认值。
+    """
+    normalized: dict[str, Any] = {}
+    for key, raw in changes.items():
+        spec = BY_KEY.get(key)
+        if spec is None:
+            raise ValueError(f"未知的配置项: {key}")
+        if spec.secret and raw == KEEP_SECRET:
+            continue
+        value = coerce(spec, raw)
+        validate_constraints(spec, value)
+        normalized[key] = value
+
+    for key, value in normalized.items():
+        spec = BY_KEY[key]
+        # 空串等价于"回退默认"，直接删掉覆盖记录
+        if spec.secret and value == "":
+            db.query(SystemSetting).filter(SystemSetting.key == key).delete()
+            continue
+        row = db.scalar(select(SystemSetting).where(SystemSetting.key == key))
+        if row is None:
+            row = SystemSetting(key=key, value=value, updated_by=actor_id)
+            db.add(row)
+        else:
+            row.value = value
+            row.updated_by = actor_id
+
+    db.flush()
+    apply_overrides(db)
+    return get_all(db)
+
+
+def reset_all(db: Session, actor_id: Any) -> list[dict[str, Any]]:
+    """删除全部覆盖项，恢复为环境变量 / 代码默认值。"""
+    db.query(SystemSetting).delete()
+    db.flush()
+    apply_overrides(db)
+    return get_all(db)
+
+
+def apply_overrides(db: Session) -> None:
+    """把数据库中的覆盖项装载进进程，使 get_settings() 返回生效值。"""
+    overrides = _overrides(db)
+    runtime = {BY_KEY[key].field: value for key, value in overrides.items()}
+    from app.core.config import set_runtime_overrides
+
+    set_runtime_overrides(runtime)
+    logger.info("runtime config overrides applied: %s", sorted(runtime))
+
+
+def load_on_startup() -> None:
+    """应用启动时从数据库装载配置覆盖；表不存在或读取失败时降级为默认值。"""
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        apply_overrides(db)
+    except Exception:
+        db.rollback()
+        logger.warning("failed to load system settings on startup, using env defaults", exc_info=True)
+    finally:
+        db.close()

@@ -14,6 +14,7 @@ from app.models.platform import (
 )
 from app.models.project import Project
 from app.models.session import UserSession
+from app.models.system_setting import SystemSetting
 from app.models.testing import (
     ApiEndpoint,
     DataReport,
@@ -50,6 +51,7 @@ __all__ = [
     "TestCase",
     "TestCaseVersion",
     "TestRun",
+    "SystemSetting",
     "User",
     "UserSession",
 ]
