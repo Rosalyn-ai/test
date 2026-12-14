@@ -26,6 +26,15 @@ def tick(worker_id: str) -> bool:
 
         recover_stale_runs(db)
         db.commit()
+        # US-08.4：每轮顺带清理过期证据。清理失败不影响本轮任务处理。
+        try:
+            from app.modules.artifacts.service import purge_expired_artifacts
+
+            purge_expired_artifacts(db)
+            db.commit()
+        except Exception:
+            logger.warning("清理过期证据失败，本轮跳过", exc_info=True)
+            db.rollback()
     finally:
         db.close()
     db = SessionLocal()

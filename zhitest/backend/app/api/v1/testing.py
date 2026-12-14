@@ -1,4 +1,5 @@
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
@@ -59,17 +60,41 @@ class ReviewBody(BaseModel):
 
 
 class EditBody(BaseModel):
+    """编辑用例版本的请求体。
+
+    未提供（None）的字段沿用当前版本取值。name/description/scenario/basis 属于
+    非可执行内容，仅修改它们时原地更新；method/relativePath/headers/query/
+    pathParams/body/timeout/assertions/extract/dependencies 属于可执行内容，
+    任一变化时新增版本。body 传 null 按未提供处理，需要清空请求体请传空对象。
+    """
+
     name: str | None = Field(default=None, max_length=200)
     description: str | None = Field(default=None, max_length=4000)
+    scenario: str | None = Field(default=None, max_length=64)
+    basis: str | None = None
+    method: str | None = Field(default=None, max_length=16)
+    relative_path: str | None = Field(default=None, alias="relativePath", max_length=300)
+    headers: dict[str, Any] | None = None
+    query: dict[str, Any] | None = None
+    path_params: dict[str, Any] | None = Field(default=None, alias="pathParams")
+    body: Any | None = None
+    timeout_seconds: int | None = Field(default=None, alias="timeout")
     assertions: list[dict] | None = None
+    extract: list[dict] | None = None
+    dependencies: list[str] | None = None
+
     # US-07.2：修改时可直接替换 pytest 草稿，新版本继承未改动的部分，
     # 并回到待审核状态受同一套基线门禁约束。
     pytestCode: str | None = Field(default=None, max_length=100000)
     declaredVariables: list[str] | None = None
 
+    model_config = {"populate_by_name": True}
+
 
 class RunBody(BaseModel):
     confirm_writes: bool = Field(default=False, alias="confirmWrites")
+    # US-08.3：单次执行可覆盖覆盖率采集地址（不传则用环境配置）。
+    coverage_endpoint: str | None = Field(default=None, alias="coverageEndpoint", max_length=500)
 
     model_config = {"populate_by_name": True}
 
@@ -243,12 +268,25 @@ def edit(
         version_id,
         name=body.name,
         description=body.description,
+        scenario=body.scenario,
+        basis=body.basis,
+        method=body.method,
+        relative_path=body.relative_path,
+        headers=body.headers,
+        query=body.query,
+        path_params=body.path_params,
+        body=body.body,
+        timeout_seconds=body.timeout_seconds,
         assertions=body.assertions,
+        extract=body.extract,
+        dependencies=body.dependencies,
         ip=client_ip(request, settings),
         pytest_code=body.pytestCode,
         declared_variables=body.declaredVariables,
     )
-    return success(version_payload(db, version), "已保存为新版本")
+    # 返回结构与字段保持不变：原地更新时返回的是原版本 id，据此给出更准确的提示文案。
+    message = "已保存（仅非可执行内容变更，未产生新版本）" if version.id == version_id else "已保存为新版本"
+    return success(version_payload(db, version), message)
 
 
 @router.post("/projects/{project_id}/runs", status_code=202)
@@ -267,6 +305,7 @@ def start_run(
         confirm_writes=body.confirm_writes,
         ip=client_ip(request, settings),
         idempotency_key=request.headers.get("idempotency-key"),
+        coverage_endpoint=body.coverage_endpoint,
     )
     return success(run_payload(db, run), "执行任务已入队")
 
@@ -316,6 +355,23 @@ def report(
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
     return success(report_payload(report_for_run(db, user, run_id)))
+
+
+@router.get("/runs/{run_id}/coverage")
+def coverage(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """US-08.3：读取一次执行的行覆盖率采集结果。"""
+
+    run = get_run(db, user, run_id)
+    return success(
+        {
+            "runId": str(run.id),
+            "coverage": run.coverage or {"status": "unavailable", "message": "尚未采集"},
+        }
+    )
 
 
 @router.get("/projects/{project_id}/reports")

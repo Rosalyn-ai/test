@@ -44,6 +44,20 @@ def clean_database() -> Generator[None, None, None]:
     _truncate()
 
 
+@pytest.fixture(autouse=True)
+def isolated_artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """证据归档目录指向临时目录，测试不往仓库里写 var/artifacts。
+
+    归档目录来自配置缓存，改环境变量后必须清缓存才能生效，退出时再清一次，
+    避免把临时路径留在缓存里给后续用例使用。
+    """
+
+    monkeypatch.setenv("ZHITEST_ARTIFACT_DIR", str(tmp_path / "artifacts"))
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture
 def client() -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
@@ -55,7 +69,8 @@ def _truncate() -> None:
         conn.execute(
             text(
                 "TRUNCATE TABLE schedule_events, schedules, defect_candidates, notifications, idempotency_records, "
-                "suite_items, suites, project_members, project_environments, data_reports, run_results, "
+                "suite_items, suites, project_members, project_environments, data_reports, run_artifacts, "
+                "run_results, "
                 "test_runs, review_events, test_case_versions, generation_targets, test_cases, "
                 "generation_tasks, api_endpoints, audit_logs, projects, user_sessions, users "
                 "RESTART IDENTITY CASCADE"

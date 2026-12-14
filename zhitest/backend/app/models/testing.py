@@ -131,6 +131,31 @@ class TestRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # US-08.3：行覆盖率采集结果。覆盖率工具故障时落库为 unavailable，不影响执行结果。
+    coverage: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class RunArtifact(Base):
+    """US-08.4：执行证据归档。保留期到期后软删除行并清理物理文件。"""
+
+    __tablename__ = "run_artifacts"
+    __table_args__ = (UniqueConstraint("run_id", "kind", name="uq_run_artifacts_run_kind"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("test_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    media_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="application/json", server_default="application/json"
+    )
+    storage: Mapped[str] = mapped_column(String(16), nullable=False, default="local", server_default="local")
+    object_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RunResult(Base):

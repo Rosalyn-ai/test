@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     github_token: str = Field(default="", validation_alias=AliasChoices("ZHITEST_GITHUB_TOKEN"))
     github_proxy: str = Field(default="", validation_alias=AliasChoices("ZHITEST_GITHUB_PROXY"))
     secret_key: str = Field(default="", validation_alias=AliasChoices("ZHITEST_SECRET_KEY"))
+    # US-08.3：行覆盖率采集地址（coverage json 报告）。留空表示未配置，采集结果为 unavailable。
+    coverage_endpoint: str = Field(default="", validation_alias=AliasChoices("ZHITEST_COVERAGE_ENDPOINT"))
+    # US-08.4：证据归档根目录与保留期（天）。
+    artifact_dir: str = Field(default="var/artifacts", validation_alias=AliasChoices("ZHITEST_ARTIFACT_DIR"))
+    artifact_retention_days: int = Field(
+        default=180, validation_alias=AliasChoices("ZHITEST_ARTIFACT_RETENTION_DAYS")
+    )
 
     @property
     def cors_origin_list(self) -> list[str]:

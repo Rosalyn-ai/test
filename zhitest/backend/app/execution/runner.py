@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -14,26 +15,35 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.execution.assertions import evaluate_assertions
+from app.execution.coverage import collect_coverage
 from app.models.project import Project
 from app.models.testing import RunResult, TestCaseVersion, TestRun
+from app.modules.artifacts.service import archive_run_safely
 from app.modules.testing.service import _write_report, assert_base_url_allowed
+
+logger = logging.getLogger("zhitest.runner")
 
 Transport = Callable[[dict[str, Any]], tuple[int | None, str, str | None, str | None]]
 READ_METHODS = {"GET", "HEAD"}
 
 
-def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = None) -> None:
+def execute_run(
+    db: Session,
+    run_id: uuid.UUID,
+    transport: Transport | None = None,
+    coverage_transport: httpx.BaseTransport | None = None,
+) -> None:
     run = db.get(TestRun, run_id)
     if run is None or run.status not in {"running", "cancelling"}:
         return
     project = db.get(Project, run.project_id)
     if project is None:
-        _finish(db, run, "failed", "项目不存在")
+        _finish(db, run, "failed", "项目不存在", coverage_transport)
         return
     try:
         assert_base_url_allowed(project.base_url)
     except Exception as exc:
-        _finish(db, run, "aborted", str(exc))
+        _finish(db, run, "aborted", str(exc), coverage_transport)
         return
     version_ids = [uuid.UUID(item) for item in run.snapshot.get("caseVersionIds", [])]
     versions = []
@@ -53,11 +63,11 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
         run.lease_expires_at = now + timedelta(seconds=60)
         if run.cancel_requested or run.status == "cancelling":
             _skip_rest(db, run, versions[index - 1 :], index, "用户取消")
-            _finish(db, run, "cancelled", "用户取消")
+            _finish(db, run, "cancelled", "用户取消", coverage_transport)
             return
         if aborted:
             _skip_rest(db, run, versions[index - 1 :], index, "环境异常")
-            _finish(db, run, "aborted", "连续连接失败，已中止")
+            _finish(db, run, "aborted", "连续连接失败，已中止", coverage_transport)
             return
         if any(str(dep) in failed_cases for dep in (version.dependencies or [])):
             _skip_one(db, run, version, index, "前置用例失败")
@@ -95,12 +105,12 @@ def execute_run(db: Session, run_id: uuid.UUID, transport: Transport | None = No
         db.commit()
     db.refresh(run)
     if aborted:
-        _finish(db, run, "aborted", "连续连接失败，已中止")
+        _finish(db, run, "aborted", "连续连接失败，已中止", coverage_transport)
         return
     if run.cancel_requested or run.status == "cancelling":
-        _finish(db, run, "cancelled", "用户取消")
+        _finish(db, run, "cancelled", "用户取消", coverage_transport)
         return
-    _finish(db, run, "succeeded", None)
+    _finish(db, run, "succeeded", None, coverage_transport)
 
 
 def _render_version(version: TestCaseVersion, variables: dict[str, Any]) -> Any:
@@ -238,12 +248,42 @@ def _skip_rest(db: Session, run: TestRun, versions: list[TestCaseVersion], start
         run.skipped_count += 1
 
 
-def _finish(db: Session, run: TestRun, status: str, reason: str | None) -> None:
+def _finish(
+    db: Session,
+    run: TestRun,
+    status: str,
+    reason: str | None,
+    coverage_transport: httpx.BaseTransport | None = None,
+) -> None:
     run.status = status
     run.abort_reason = reason
     run.finished_at = datetime.now(timezone.utc)
+    # US-08.3：覆盖率采集放在写报告之前，结果随报告一起持久化。
+    # 覆盖工具故障绝不影响 run.status / 计数 / 结果，因此这里再兜一层异常处理。
+    try:
+        run.coverage = collect_coverage(
+            run.snapshot.get("coverageEndpoint"), transport=coverage_transport
+        )
+    except Exception as exc:  # noqa: BLE001 - 覆盖率不得影响执行结果
+        logger.warning("覆盖率采集失败 run=%s: %s", run.id, exc)
+        run.coverage = {
+            "status": "unavailable",
+            "source": None,
+            "message": f"覆盖率工具不可用：{type(exc).__name__}",
+            "lineCoverage": None,
+            "totalLines": 0,
+            "coveredLines": 0,
+            "files": [],
+        }
     _write_report(db, run)
     db.commit()
+    # US-08.4：结果已提交，再单独归档证据。归档失败不回滚执行结果。
+    try:
+        archive_run_safely(db, run)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - 归档提交失败同样不影响已提交的结果
+        logger.warning("证据归档提交失败 run=%s: %s", run.id, exc)
+        db.rollback()
 
 
 def _build_url(base_url: str, path: str, path_params: dict[str, Any]) -> str:
