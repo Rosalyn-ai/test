@@ -9,14 +9,14 @@ from sqlalchemy.orm import Session
 from app.core.errors import AppError
 from app.models.testing import SourceSnapshot, TestCase, TestCaseVersion, TestRun
 from app.models.user import User
-from app.modules.projects.service import get_owned_project
+from app.modules.projects.service import get_owned_project, get_writable_project
 from app.modules.testing.service import ACTIVE_RUN, _require_latest, get_version_for_user
 
 PYTEST_METHOD = "PYTEST"
 
 
 def create_source_case(db: Session, user: User, project_id: UUID, target_id: str, args: list, expected: object):
-    project = get_owned_project(db, user, project_id)
+    project = get_writable_project(db, user, project_id)
     tree = project.target_tree or {}
     source_id = tree.get("snapshotId")
     target = next((item for item in tree.get("targets", []) if item["id"] == target_id), None)

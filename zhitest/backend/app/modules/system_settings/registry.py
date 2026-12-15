@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,7 @@ SPECS: tuple[SettingSpec, ...] = (
         field="llm_api_key",
         value_type="str",
         secret=True,
-        description="仅保存在服务端，展示时脱敏；留空则回退到环境变量",
+        description="保存前需配置 ZHITEST_SECRET_KEY，数据库加密存储。留空则回退到环境变量",
     ),
     SettingSpec(
         key="limits.sessionTtlSeconds",
@@ -85,6 +86,8 @@ SPECS: tuple[SettingSpec, ...] = (
     ),
 )
 
+LOG_LEVELS: frozenset[str] = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+
 BY_KEY: dict[str, SettingSpec] = {spec.key: spec for spec in SPECS}
 
 GROUP_LABELS: dict[str, str] = {
@@ -112,10 +115,18 @@ def coerce(spec: SettingSpec, value: Any) -> Any:
 
 
 def validate_constraints(spec: SettingSpec, value: Any) -> None:
-    """业务约束校验。"""
+    """业务约束校验，覆盖注册表里所有可写配置项。"""
     if spec.key == "limits.sessionTtlSeconds" and not (60 <= value <= 60 * 60 * 24 * 30):
         raise ValueError("会话有效期需在 60 秒到 30 天之间")
     if spec.key in {"security.targetAllowlist", "security.corsOrigins"}:
         items = [item.strip() for item in str(value).split(",") if item.strip()]
         if not items:
             raise ValueError("白名单不能为空")
+    if spec.key == "limits.logLevel" and str(value).strip().upper() not in LOG_LEVELS:
+        raise ValueError("日志级别需为 DEBUG/INFO/WARNING/ERROR/CRITICAL 之一")
+    if spec.key == "llm.baseUrl":
+        parsed = urlparse(str(value).strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("模型服务地址必须是合法的 http/https URL")
+    if spec.key == "llm.model" and not str(value).strip():
+        raise ValueError("模型名称不能为空")

@@ -37,7 +37,9 @@ def project_payload(project: Project, db: Session | None = None) -> dict[str, ob
         from app.modules.testing.service import pass_rate
 
         endpoint_count = (
-            db.scalar(select(func.count()).select_from(ApiEndpoint).where(ApiEndpoint.project_id == project.id)) or 0
+            db.scalar(select(func.count()).select_from(ApiEndpoint).where(
+                ApiEndpoint.project_id == project.id, ApiEndpoint.disabled.is_(False)
+            )) or 0
         )
         case_count = db.scalar(select(func.count()).select_from(TestCase).where(TestCase.project_id == project.id)) or 0
         last = db.scalar(
@@ -132,4 +134,14 @@ def get_owned_project(db: Session, user: User, project_id: uuid.UUID) -> Project
     project = db.get(Project, project_id)
     if project is None or project.owner_id != user.id:
         raise AppError(404, "NOT_FOUND", "资源不存在")
+    return project
+
+
+def get_writable_project(db: Session, user: User, project_id: uuid.UUID) -> Project:
+    """在写入资产或创建任务前重新检查状态，和归档操作串行化。"""
+    project = get_owned_project(db, user, project_id)
+    # 同一事务中站点导入可能已更新执行地址和扫描摘要，不能用整行刷新覆盖它们。
+    db.refresh(project, attribute_names=["status"], with_for_update=True)
+    if project.status == "archived":
+        raise AppError(409, "ARCHIVED", "项目已归档，请恢复后再修改资产或生成用例")
     return project

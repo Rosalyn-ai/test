@@ -108,7 +108,7 @@ export function SettingsPage() {
     const changes: Record<string, string | number> = {};
     for (const item of itemList) {
       const next = draft[item.key];
-      if (next === undefined) continue;
+      if (next === undefined || next === toInputValue(item)) continue;
       if (item.secret && next === KEEP_SECRET) continue;
       changes[item.key] = item.type === "int" ? Number(next) : String(next);
     }
@@ -200,7 +200,7 @@ export function SettingsPage() {
                         type={item.secret ? "password" : "text"}
                         autoComplete="off"
                         value={String(draft[item.key] ?? "")}
-                        placeholder={item.secret ? "留空表示不修改" : undefined}
+                        placeholder={item.secret ? "清空后回退到环境变量" : undefined}
                         onChange={(event) => setField(item.key, event.target.value)}
                       />
                     )}

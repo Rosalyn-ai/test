@@ -144,7 +144,7 @@ export function ProjectManagePage() {
         <Button onClick={() => navigate(`/projects/${projectId}`)}>返回项目</Button>
       </Space>
       {error ? <Alert type="error" showIcon message={error} /> : null}
-      {archived ? <Alert type="warning" showIcon message="项目已归档，不能再执行。恢复后可以继续使用。" /> : null}
+      {archived ? <Alert type="warning" showIcon message="项目已归档，接口和用例仅供查看。恢复后可以继续导入、生成和执行。" /> : null}
 
       <Card title="执行环境">
         <Typography.Paragraph type="secondary">
@@ -260,7 +260,7 @@ export function ProjectManagePage() {
         onOk={() => archive.mutate()}
         confirmLoading={archive.isPending}
       >
-        {archived ? "恢复后可以继续生成和执行。" : "归档后不能再执行。之后可以恢复。"}
+        {archived ? "恢复后可以继续生成和执行。" : "归档后将暂停接口导入、用例变更与执行。之后可以恢复。"}
       </Modal>
       <Modal
         title="永久删除项目"

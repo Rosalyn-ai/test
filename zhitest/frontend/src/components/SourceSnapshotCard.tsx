@@ -4,7 +4,7 @@ import { useState } from "react";
 import { errorText } from "../api/client";
 import { analyzeSourceSnapshot, generateSourceCase, getSourceTargetTree, uploadSourceSnapshot } from "../api/resources";
 
-export function SourceSnapshotCard({ projectId }: { projectId: string }) {
+export function SourceSnapshotCard({ projectId, archived }: { projectId: string; archived: boolean }) {
   const [file, setFile] = useState<File | null>(null);
   const [targetId, setTargetId] = useState<string | null>(null);
   const [argsText, setArgsText] = useState("[]");
@@ -40,8 +40,8 @@ export function SourceSnapshotCard({ projectId }: { projectId: string }) {
       <Space direction="vertical" style={{ width: "100%" }}>
         <Space wrap>
           <input aria-label="选择源码 ZIP" type="file" accept=".zip,application/zip"
-            onChange={(event) => setFile(event.target.files?.[0] ?? null)} disabled={upload.isPending} />
-          <Button type="primary" disabled={!file} loading={upload.isPending}
+            onChange={(event) => setFile(event.target.files?.[0] ?? null)} disabled={archived || upload.isPending} />
+          <Button type="primary" disabled={archived || !file} loading={upload.isPending}
             onClick={() => { if (file) upload.mutate(file); }}>上传并分析</Button>
         </Space>
         {upload.isError && <Alert type="error" showIcon message={errorText(upload.error)} />}
@@ -55,7 +55,7 @@ export function SourceSnapshotCard({ projectId }: { projectId: string }) {
         {tree.data && <List size="small" dataSource={tree.data.targets} pagination={{ pageSize: 8 }}
           locale={{ emptyText: "没有识别到可测目标" }}
           renderItem={(target) => (
-            <List.Item key={target.id} actions={tree.data?.snapshotId && target.language === "python" && target.kind === "function" ? [
+            <List.Item key={target.id} actions={!archived && tree.data?.snapshotId && target.language === "python" && target.kind === "function" ? [
               <Button key="draft" size="small" onClick={() => {
                 draft.reset();
                 setArgsText("[]");
@@ -68,7 +68,7 @@ export function SourceSnapshotCard({ projectId }: { projectId: string }) {
             </List.Item>
           )} />}
         {draft.isSuccess && <Alert type="success" showIcon message="pytest 草稿已保存，请到测试用例审核提交。" />}
-        <Modal title="生成函数返回值测试" open={targetId !== null} confirmLoading={draft.isPending}
+        <Modal title="生成函数返回值测试" open={!archived && targetId !== null} confirmLoading={draft.isPending}
           onCancel={() => setTargetId(null)} onOk={() => { if (targetId) draft.mutate(targetId); }}
           okButtonProps={{ disabled: !expectedText.trim() }}>
           <Space direction="vertical" style={{ width: "100%" }}>

@@ -40,6 +40,12 @@ def parse_openapi_document(raw: str, *, include_empty_errors: bool = False) -> d
         if not isinstance(item, dict):
             errors.append({"loc": f"paths.{path}", "msg": "路径定义不是对象"})
             continue
+        for unsupported in ("head", "options", "trace"):
+            if unsupported in item:
+                errors.append({
+                    "loc": f"paths.{path}.{unsupported}",
+                    "msg": f"暂不支持 {unsupported.upper()} 方法，请移除该操作后再导入",
+                })
         for method in _METHODS:
             operation = item.get(method)
             if operation is None:
@@ -180,8 +186,13 @@ def _operation(
     body = None
     request_body = operation.get("requestBody")
     if isinstance(request_body, dict):
+        if "$ref" in request_body:
+            request_body = _resolve(document, str(request_body["$ref"]), f"{method} {path} requestBody")
         content = request_body.get("content") or {}
         json_body = content.get("application/json") if isinstance(content, dict) else None
+        if content and not isinstance(json_body, dict):
+            media = ", ".join(map(str, content)) if isinstance(content, dict) else "未知"
+            raise ValueError(f"请求体类型 {media} 暂不支持，仅支持 application/json")
         if isinstance(json_body, dict):
             body = _schema(document, json_body.get("schema") or {}, f"{method} {path} requestBody")
     responses: dict[str, Any] = {}

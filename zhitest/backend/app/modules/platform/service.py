@@ -27,7 +27,7 @@ from app.models.project import Project
 from app.models.testing import ApiEndpoint, RunResult, TestCase, TestCaseVersion, TestRun
 from app.models.user import User
 from app.modules.audit.service import write_audit
-from app.modules.projects.service import get_owned_project, validate_base_url
+from app.modules.projects.service import get_owned_project, get_writable_project, validate_base_url
 from app.modules.testing.service import (
     ACTIVE_RUN,
     WRITE_METHODS,
@@ -133,11 +133,10 @@ def preview_project_openapi(db: Session, project_id: uuid.UUID, raw: str) -> dic
 
 
 def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip: str | None) -> dict[str, Any]:
-    project = get_owned_project(db, user, project_id)
+    project = get_writable_project(db, user, project_id)
     parsed = preview_openapi(raw)
     if parsed["errors"]:
         raise AppError(422, "VALIDATION_ERROR", "接口文档存在错误，未导入", parsed["errors"])
-    db.execute(select(Project.id).where(Project.id == project.id).with_for_update()).scalar_one()
     endpoints = db.scalars(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id)).all()
     existing = {(endpoint.method, endpoint.path): endpoint for endpoint in endpoints}
     incoming = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
