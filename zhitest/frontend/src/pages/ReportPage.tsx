@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Card, Descriptions, List, Space, Tag, Typography } from "antd";
+import { Alert, Button, Card, Collapse, Descriptions, List, Space, Tag, Typography } from "antd";
 import { useState } from "react";
 import { DownloadOutlined, FilePdfOutlined, FileImageOutlined, LinkOutlined, CopyOutlined } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -33,6 +33,7 @@ export function ReportPage() {
     queryKey: ["report", activeId],
     queryFn: async () => (await getReport(activeId ?? "")).data,
     enabled: Boolean(activeId),
+    refetchInterval: ({ state }) => state.data?.aiStatus === "pending" ? 2000 : false,
   });
 
   if (!projectId) {
@@ -40,6 +41,7 @@ export function ReportPage() {
   }
 
   const data = report.data?.data;
+  const analysisPending = report.data?.aiStatus === "pending";
   const evidenceExpiresAt = report.data?.evidenceExpiresAt;
   const evidenceExpired = evidenceExpiresAt ? Date.parse(evidenceExpiresAt) <= Date.now() : false;
   return (
@@ -149,16 +151,23 @@ export function ReportPage() {
           ) : shareNotice ? (
             <Alert type="info" showIcon style={{ marginTop: 8 }} message={shareNotice} />
           ) : null}
-          <Button loading={analysis.isPending} onClick={() => {
+          <Button disabled={analysisPending} loading={analysis.isPending} onClick={() => {
             setExportError(null);
             analysis.mutate(activeId, { onError: (error) => setExportError(errorText(error)) });
-          }}>用大模型生成研判</Button>
+          }}>{report.data?.aiStatus === "failed" ? "重试模型研判" : "用大模型生成研判"}</Button>
           <Alert
-            type={report.data?.aiStatus === "succeeded" ? "success" : report.data?.aiStatus === "mock" ? "info" : "warning"}
+            type={report.data?.aiStatus === "succeeded" ? "success" : analysisPending || report.data?.aiStatus === "mock" ? "info" : "warning"}
             showIcon
-            message={data.aiModel ? `研判模型 ${data.aiModel}` : "测试研判"}
+            message={analysisPending ? "正在生成模型研判" : data.aiModel ? `研判模型 ${data.aiModel}` : "测试研判"}
             description={<div style={{ whiteSpace: "pre-wrap" }}>{report.data?.aiMessage}</div>}
           />
+          {data.snapshot.detectionGuidance?.length ? (
+            <Collapse items={data.snapshot.detectionGuidance.map((group) => ({
+              key: group.generationTaskId,
+              label: `检测建议 · 生成任务 ${group.generationTaskId.slice(0, 8)} · ${group.caseVersionIds.length} 条关联用例`,
+              children: <div style={{ whiteSpace: "pre-wrap" }}>{group.guidance}</div>,
+            }))} />
+          ) : null}
           <Card>
             <Descriptions column={{ xs: 1, md: 3 }}>
               <Descriptions.Item label="任务状态">{RUN_LABEL[data.status] ?? data.status}</Descriptions.Item>

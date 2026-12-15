@@ -787,6 +787,9 @@ def _create_run_body(
         "model": model_name,
         "suiteId": str(suite_id) if suite_id else None,
     }
+    guidance = _run_detection_guidance(db, project.id, ordered)
+    if guidance:
+        snapshot["detectionGuidance"] = guidance
     # US-08.3：覆盖率地址随任务冻结进快照，执行时不再读配置，保证可复现。
     # 空串按"未配置"处理，最终落 None。
     from app.core.config import get_settings as _get_settings
@@ -817,6 +820,32 @@ def _create_run_body(
         ip=ip,
     )
     return run
+
+
+def _run_detection_guidance(
+    db: Session, project_id: uuid.UUID, versions: list[TestCaseVersion],
+) -> list[dict[str, Any]]:
+    case_tasks = {
+        case_id: (task_id, guidance)
+        for case_id, task_id, guidance in db.execute(
+            select(TestCase.id, GenerationTask.id, GenerationTask.detection_guidance)
+            .join(GenerationTask, TestCase.generation_task_id == GenerationTask.id)
+            .where(
+                TestCase.id.in_({version.case_id for version in versions}),
+                GenerationTask.project_id == project_id,
+                GenerationTask.provider == "llm",
+                GenerationTask.detection_guidance.is_not(None),
+            )
+        )
+    }
+    groups: dict[uuid.UUID, dict[str, Any]] = {}
+    for version in versions:
+        if version.case_id not in case_tasks:
+            continue
+        task_id, guidance = case_tasks[version.case_id]
+        group = groups.setdefault(task_id, {"generationTaskId": str(task_id), "guidance": guidance, "caseVersionIds": []})
+        group["caseVersionIds"].append(str(version.id))
+    return list(groups.values())
 
 
 def assert_base_url_allowed(base_url: str) -> None:
@@ -943,7 +972,15 @@ def _model_report(db: Session, payload: dict[str, Any]) -> tuple[str, str, str |
 
 
 def regenerate_report_analysis(db: Session, user: User, run_id: uuid.UUID) -> DataReport:
-    report = report_for_run(db, user, run_id)
+    run = get_run(db, user, run_id)
+    report = db.scalar(select(DataReport).where(DataReport.run_id == run.id).with_for_update())
+    if report is None:
+        raise AppError(404, "NOT_FOUND", "报告尚未生成")
+    _apply_report_analysis(db, report)
+    return report
+
+
+def _apply_report_analysis(db: Session, report: DataReport) -> None:
     status, message, model = _model_report(db, report.payload)
     # A transient retry failure should not discard an already completed analysis.
     if status == "failed" and report.ai_status == "succeeded":
@@ -952,7 +989,26 @@ def regenerate_report_analysis(db: Session, user: User, run_id: uuid.UUID) -> Da
     report.ai_message = message
     report.payload = {**report.payload, "aiModel": model}
     db.flush()
-    return report
+
+
+def process_next_report_analysis(db: Session) -> bool:
+    report = db.scalar(
+        select(DataReport)
+        .where(DataReport.ai_status == "pending")
+        .order_by(DataReport.created_at, DataReport.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if report is None:
+        return False
+    try:
+        _apply_report_analysis(db, report)
+    except AppError as error:
+        if error.code != "MODEL_NOT_CONFIGURED":
+            raise
+        report.ai_status = "failed"
+        report.ai_message = error.message
+    return True
 
 
 def _write_report(db: Session, run: TestRun) -> DataReport:
@@ -1001,14 +1057,12 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
             for item in results
         ],
     }
-    try:
-        ai_status, ai_message, model = _model_report(db, payload)
-        payload["aiModel"] = model
-    except AppError as exc:
-        if exc.code != "MODEL_NOT_CONFIGURED":
-            raise
-        # 柴诗雨：Mock 研判。无真实模型密钥时，按 7 类内置 bug 规则输出归因，
-        # 状态用 mock 区分于真实模型分析，结论自带来源标注。
+    from app.modules.system_settings.service import report_model_settings
+
+    if report_model_settings(db).llm_api_key.strip():
+        ai_status = "pending"
+        ai_message = "数据报告已生成，模型研判正在排队。"
+    else:
         from app.modules.ai.mock_triage import MockTriageProvider
 
         ai_status = "mock"
@@ -1122,7 +1176,7 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
                 if not accepted:
                     raise ValueError("；".join(errors) if errors else "生成结果为空")
                 for item in accepted:
-                    _store_draft(db, project, endpoint, item, task.created_by)
+                    _store_draft(db, project, endpoint, item, task)
                 current = db.get(GenerationTarget, target_id)
                 if current is None:
                     raise ValueError("生成目标丢失")
@@ -1159,8 +1213,11 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
     db.commit()
 
 
-def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dict[str, Any], user_id: uuid.UUID) -> None:
-    case = TestCase(project_id=project.id, endpoint_id=endpoint.id, created_at=datetime.now(timezone.utc))
+def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dict[str, Any], task: GenerationTask) -> None:
+    case = TestCase(
+        project_id=project.id, endpoint_id=endpoint.id, generation_task_id=task.id,
+        created_at=datetime.now(timezone.utc),
+    )
     db.add(case)
     db.flush()
     db.add(
@@ -1183,7 +1240,7 @@ def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dic
             review_status="draft",
             enabled=True,
             origin=str(item.get("origin") or "mock"),
-            created_by=user_id,
+            created_by=task.created_by,
             created_at=datetime.now(timezone.utc),
         )
     )

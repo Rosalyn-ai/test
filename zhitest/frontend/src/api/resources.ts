@@ -136,7 +136,12 @@ export interface ReportItem {
       totalLines?: number;
       files?: { path: string; lineCoverage: number | null; coveredLines: number; totalLines: number }[];
     } | null;
-    snapshot: { baseUrl?: string; specVersions?: number[]; siteScan?: SiteScanSummary };
+    snapshot: {
+      baseUrl?: string;
+      specVersions?: number[];
+      siteScan?: SiteScanSummary;
+      detectionGuidance?: { generationTaskId: string; guidance: string; caseVersionIds: string[] }[];
+    };
     results: RunItem["results"];
   };
 }

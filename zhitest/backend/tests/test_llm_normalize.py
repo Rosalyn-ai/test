@@ -142,9 +142,13 @@ def test_triage_sends_failure_details_not_only_counts() -> None:
         "passedCount": 8,
         "assertionFailedCount": 10,
         "passRateText": "44%",
+        "snapshot": {"detectionGuidance": [{
+            "generationTaskId": "task-1", "guidance": "验证商品列表与详情", "caseVersionIds": ["case-1", "case-2"],
+        }]},
         "results": [
-            {"status": "passed", "name": "列表成功", "assertionResults": []},
+            {"caseVersionId": "case-1", "status": "passed", "name": "列表成功", "assertionResults": []},
             {
+                "caseVersionId": "case-2",
                 "status": "assertion_failed",
                 "name": "价格类型",
                 "method": "GET",
@@ -184,6 +188,9 @@ def test_triage_sends_failure_details_not_only_counts() -> None:
     assert "/api/products/p-1" in user
     assert "sk-should-not-pass" not in user
     assert "sk-***" in user
+    prompt = json.loads(user)
+    assert prompt["detectionGuidance"][0]["resultCounts"] == {"passed": 1, "assertion_failed": 1}
+    assert prompt["failures"][0]["generationTaskId"] == "task-1"
     details = failure_details(report)
     assert details[0]["failedAssertions"][0]["expected"] == "number"
     assert details[0]["failedAssertions"][0]["actual"] == "string"

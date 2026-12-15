@@ -16,7 +16,7 @@ from app.core.logging import setup_logging
 from app.db.session import SessionLocal
 from app.execution.runner import execute_run
 from app.modules.testing.artifacts import ArtifactStore
-from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task
+from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task, process_next_report_analysis
 
 logger = logging.getLogger("zhitest.worker")
 
@@ -96,6 +96,7 @@ def main() -> None:
     worker_id = socket.gethostname()
     logger.info("worker %s started", worker_id)
     Thread(target=poll_generation, name="generation-worker", daemon=True).start()
+    Thread(target=poll_report_analysis, name="report-analysis-worker", daemon=True).start()
     next_cleanup = time.monotonic()
     while True:
         if time.monotonic() >= next_cleanup:
@@ -110,6 +111,18 @@ def main() -> None:
         worked = tick(worker_id)
         if not worked:
             time.sleep(0.5)
+
+
+def poll_report_analysis() -> None:
+    while True:
+        try:
+            with SessionLocal.begin() as db:
+                worked = process_next_report_analysis(db)
+            if worked:
+                continue
+        except Exception:
+            logger.exception("report analysis worker failed")
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":
