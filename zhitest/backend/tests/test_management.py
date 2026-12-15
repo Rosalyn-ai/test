@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
@@ -85,6 +86,26 @@ def test_members_add_role_and_remove(client: TestClient, db_session: Session) ->
     assert client.get(f"/api/v1/projects/{project_id}/members").json()["data"]["items"] == []
     missing = client.post(f"/api/v1/projects/{project_id}/members", json={"username": "nobody", "role": "tester"})
     assert missing.status_code == 404
+
+
+def test_notifications_are_private_and_do_not_grant_project_access(client: TestClient, db_session: Session) -> None:
+    project_id = _project(client)
+    owner = client.get("/api/v1/auth/me").json()["data"]["id"]
+    _user(db_session, "sprint5_notification_reader")
+    reader_id = db_session.scalar(select(User.id).where(User.username == "sprint5_notification_reader"))
+    owner_note = Notification(user_id=uuid.UUID(owner), title="执行完成", body="项目运行已完成")
+    shared_hint = Notification(user_id=reader_id, title="测试项目链接", body=f"/projects/{project_id}")
+    db_session.add_all([owner_note, shared_hint])
+    db_session.commit()
+
+    assert login(client, "sprint5_notification_reader", "Member_Pass_123").status_code == 200
+    items = client.get("/api/v1/notifications").json()["data"]["items"]
+    assert [item["id"] for item in items] == [str(shared_hint.id)]
+    assert client.post(f"/api/v1/notifications/{owner_note.id}/read").status_code == 404
+    assert client.get(f"/api/v1/projects/{project_id}").status_code in {403, 404}
+    assert client.post("/api/v1/notifications/read-all").json()["data"]["count"] == 1
+    db_session.refresh(owner_note)
+    assert owner_note.read_at is None
 
 
 def test_batch_review_approves_pending_cases(client: TestClient, db_session: Session) -> None:

@@ -323,6 +323,8 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         assert finished.status == "succeeded"
         assert finished.assertion_failed_count > 0
         assert finished.passed_count > 0
+        notifications = client.get("/api/v1/notifications").json()["data"]["items"]
+        assert sum(item["title"] == "执行完成" for item in notifications) == 1
         report = db_session.scalar(select(testing_models.DataReport).where(testing_models.DataReport.run_id == run_id))
         assert report is not None
         # 柴诗雨：无真实模型密钥时，报告由内置规则研判，状态为 mock
