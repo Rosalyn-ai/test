@@ -39,8 +39,13 @@ def report_model_settings(db: Session) -> Settings:
 
 
 def _default_value(field: str) -> Any:
-    settings = get_settings()
-    return getattr(settings, field)
+    """读取未被运行时覆盖的环境变量 / 代码默认值。
+
+    不能直接复用 get_settings()：管理员保存配置后 set_runtime_overrides()
+    会把覆盖值写进那个实例，导致 get_all() 返回的 defaultValue 跟着变成当前值，
+    前端「恢复默认」就失去了参照。这里构造一个干净的 Settings 实例。
+    """
+    return getattr(Settings(), field)
 
 
 def _overrides(db: Session) -> dict[str, Any]:
@@ -90,10 +95,14 @@ def get_all(db: Session) -> list[dict[str, Any]]:
     return result
 
 
-def update_values(db: Session, changes: dict[str, Any], actor_id: Any) -> list[dict[str, Any]]:
-    """校验并写入配置覆盖项，返回更新后的配置清单。
+def update_values(
+    db: Session, changes: dict[str, Any], actor_id: Any
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """校验并写入配置覆盖项。
 
+    返回 (更新后的配置清单, 实际写入/删除的 key 列表)。
     密钥项回传 KEEP_SECRET 时保持原值不变；回传空串表示清空并回退默认值。
+    实际变更列表供调用方写审计，避免把占位符或空变更记进审计日志。
     """
     normalized: dict[str, Any] = {}
     for key, raw in changes.items():
@@ -103,6 +112,8 @@ def update_values(db: Session, changes: dict[str, Any], actor_id: Any) -> list[d
         if spec.secret and raw == KEEP_SECRET:
             continue
         value = coerce(spec, raw)
+        if spec.key == "limits.logLevel":
+            value = value.strip().upper()
         validate_constraints(spec, value)
         normalized[key] = value
 
@@ -122,7 +133,7 @@ def update_values(db: Session, changes: dict[str, Any], actor_id: Any) -> list[d
 
     db.flush()
     apply_overrides(db)
-    return get_all(db)
+    return get_all(db), sorted(normalized)
 
 
 def reset_all(db: Session, actor_id: Any) -> list[dict[str, Any]]:
