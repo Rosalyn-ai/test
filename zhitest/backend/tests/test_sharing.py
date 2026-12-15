@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import AppError
 from app.modules import sharing
 from tests.helpers import login
@@ -111,3 +112,74 @@ def test_share_token_payload_is_url_safe() -> None:
     # base64url 不含 + / =，令牌可直接放进 URL 路径
     assert "/" not in token and "+" not in token and "=" not in token
     assert expires_at > int(time.time())
+
+
+# ---- 部署密钥与兜底常量（Issue #45） ----
+
+def _sign(raw: bytes, key: str) -> str:
+    return sharing._b64encode(hmac.new(key.encode("utf-8"), raw, hashlib.sha256).digest())
+
+
+def test_production_without_master_key_refuses_to_sign(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ZHITEST_ENV", "production")
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(AppError) as error:
+            sharing.require_share_secret()
+        assert error.value.code == "SHARE_SECRET_MISSING"
+        # 校验侧统一转成 ValueError，由接口层返回 403，不泄露部署配置状态
+        with pytest.raises(ValueError):
+            sharing.verify_share_token("anything.here")
+    finally:
+        get_settings.cache_clear()
+
+
+def test_fallback_signed_token_rejected_in_production(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ZHITEST_ENV", "production")
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "")
+    get_settings.cache_clear()
+    try:
+        payload = {"run": str(uuid.uuid4()), "exp": int(time.time()) + 600, "nonce": "x"}
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        token = f"{sharing._b64encode(raw)}.{_sign(raw, sharing._DEV_FALLBACK_SECRET)}"
+        response = client.get(f"/api/v1/shared/report/{token}")
+        assert response.status_code == 403
+        assert response.json()["code"] == "SHARE_LINK_INVALID"
+        assert token not in response.text
+    finally:
+        get_settings.cache_clear()
+
+
+def test_configured_master_key_replaces_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "a-real-32-character-deployment-key-0001"
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", key)
+    get_settings.cache_clear()
+    try:
+        assert sharing.require_share_secret() == key
+        assert sharing._secret() != sharing._DEV_FALLBACK_SECRET
+    finally:
+        get_settings.cache_clear()
+
+
+def test_rotating_master_key_invalidates_previous_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    run_id = "77777777-7777-7777-7777-777777777777"
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "first-32-character-deployment-key-01")
+    get_settings.cache_clear()
+    try:
+        token, _ = sharing.create_share_token(run_id, ttl_seconds=600)
+        assert sharing.verify_share_token(token) == run_id
+        monkeypatch.setenv("ZHITEST_SECRET_KEY", "second-32-character-deployment-key-1")
+        get_settings.cache_clear()
+        with pytest.raises(ValueError):
+            sharing.verify_share_token(token)
+        # 用先前那把密钥签名的兜底常量也不能通过
+        payload = {"run": run_id, "exp": int(time.time()) + 600, "nonce": "x"}
+        raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        forged = f"{sharing._b64encode(raw)}.{_sign(raw, sharing._DEV_FALLBACK_SECRET)}"
+        with pytest.raises(ValueError):
+            sharing.verify_share_token(forged)
+    finally:
+        get_settings.cache_clear()

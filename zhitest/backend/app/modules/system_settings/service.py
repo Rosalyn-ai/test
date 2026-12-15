@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hmac
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -32,6 +33,26 @@ from app.modules.system_settings.registry import (
 logger = logging.getLogger("zhitest.settings")
 
 KEEP_SECRET = "__KEEP__"
+
+
+@dataclass(frozen=True)
+class SettingsLoadStatus:
+    """启动装载系统配置的结果，供健康检查与配置页展示。"""
+
+    ok: bool
+    reason: str | None = None
+    overrides: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"status": "ok" if self.ok else "degraded", "code": self.reason, "overrides": self.overrides}
+
+
+_last_load_status: SettingsLoadStatus | None = None
+
+
+def settings_load_status() -> SettingsLoadStatus | None:
+    """返回最近一次启动装载的状态；尚未启动时为 None。"""
+    return _last_load_status
 
 
 def _secret_cipher() -> Fernet:
@@ -190,22 +211,44 @@ def apply_overrides(db: Session) -> None:
     logger.info("runtime config overrides applied: %s", sorted(runtime))
 
 
-def load_on_startup() -> None:
-    """应用启动时从数据库装载配置覆盖；表不存在或读取失败时降级为默认值。"""
+def load_on_startup() -> SettingsLoadStatus:
+    """应用启动时从数据库装载配置覆盖，并返回可见的装载状态。
+
+    失败时仍降级为环境变量默认值（保证服务可用），但区分解密失败、迁移待处理
+    与其他异常，并由 health / settings 概览暴露，避免自定义配置无声失效。
+    """
+    global _last_load_status
+    from app.core.config import runtime_override_fields
     from app.db.session import SessionLocal
 
     db = SessionLocal()
     try:
+        migration_pending = False
         row = db.scalar(select(SystemSetting).where(SystemSetting.key == "llm.apiKey").with_for_update())
         if row is not None and isinstance(row.value, str) and row.value:
             if len(Settings().secret_key.strip()) >= 32:
                 row.value = _seal(row.value)
                 db.commit()
             else:
-                logger.warning("旧模型密钥仍待加密，请配置至少 32 位随机 ZHITEST_SECRET_KEY 并重启 API")
+                migration_pending = True
+                logger.warning("旧模型密钥仍待加密：缺少至少 32 位 ZHITEST_SECRET_KEY，本次未迁移")
+        # apply_overrides 先整体构造 overrides 再一次性 set_runtime_overrides，
+        # 解密失败时不会写入半套覆盖，保持这个原子性。
         apply_overrides(db)
+        count = len(runtime_override_fields())
+        _last_load_status = (
+            SettingsLoadStatus(ok=False, reason="SETTINGS_MIGRATION_PENDING", overrides=count)
+            if migration_pending
+            else SettingsLoadStatus(ok=True, overrides=count)
+        )
+    except AppError as exc:
+        db.rollback()
+        logger.error("system settings load failed: %s - %s", exc.code, exc.message)
+        _last_load_status = SettingsLoadStatus(ok=False, reason=exc.code)
     except Exception:
         db.rollback()
-        logger.warning("failed to load system settings on startup, using env defaults", exc_info=True)
+        logger.exception("system settings load failed, using env defaults")
+        _last_load_status = SettingsLoadStatus(ok=False, reason="SETTINGS_LOAD_FAILED")
     finally:
         db.close()
+    return _last_load_status
