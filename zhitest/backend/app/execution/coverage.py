@@ -52,8 +52,7 @@ def parse_coverage_json(text: str) -> dict[str, Any]:
         if summary is not None and not isinstance(summary, dict):
             raise ValueError("不是 coverage.py JSON 报告")
         summary = summary or {}
-        total_lines = _as_int(summary.get("num_statements"))
-        covered_lines = _as_int(summary.get("covered_lines"))
+        covered_lines, total_lines = _line_counts(summary)
         rows.append(
             {
                 "path": str(path),
@@ -65,13 +64,7 @@ def parse_coverage_json(text: str) -> dict[str, Any]:
         summed_total += total_lines
         summed_covered += covered_lines
 
-    if isinstance(raw_totals, dict) and raw_totals:
-        total_lines = _as_int(raw_totals.get("num_statements")) or summed_total
-        covered_lines = _as_int(raw_totals.get("covered_lines")) or summed_covered
-    else:
-        # totals 缺失时用各文件求和，保证统计口径一致。
-        total_lines = summed_total
-        covered_lines = summed_covered
+    covered_lines, total_lines = _line_counts(raw_totals or {}, (summed_covered, summed_total))
 
     return {
         "totalLines": total_lines,
@@ -127,11 +120,12 @@ def _unavailable(source: str | None, message: str) -> dict[str, Any]:
     }
 
 
-def _as_int(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
+def _line_counts(summary: dict[str, Any], fallback: tuple[int, int] = (0, 0)) -> tuple[int, int]:
+    covered = summary.get("covered_lines", fallback[0])
+    total = summary.get("num_statements", fallback[1])
+    if type(covered) is not int or type(total) is not int or not 0 <= covered <= total:
+        raise ValueError("行数必须为整数，且已覆盖行数必须介于 0 和总行数之间")
+    return covered, total
 
 
 def _percent(covered: int, total: int) -> float | None:

@@ -103,6 +103,23 @@ def test_collect_coverage_zero_lines_is_none() -> None:
     assert result["totalLines"] == 0
 
 
+def test_explicit_zero_in_totals_takes_precedence_over_file_counts() -> None:
+    report = {**COVERAGE_REPORT, "totals": {"covered_lines": 0, "num_statements": 4}}
+    result = parse_coverage_json(json.dumps(report))
+    assert result["coveredLines"] == 0
+    assert result["lineCoverage"] == 0.0
+    assert result["files"][0]["coveredLines"] == 2
+
+
+@pytest.mark.parametrize("covered,total", [(13, 10), (-1, 10), (1, -1), (True, 10), (1.5, 10), (1, "10")])
+def test_collect_rejects_invalid_line_counters(covered, total) -> None:
+    counts = {"covered_lines": covered, "num_statements": total}
+    for report in ({"totals": counts}, {"files": {"invalid.py": {"summary": counts}}}):
+        result = collect_coverage(COVERAGE_ENDPOINT, transport=_transport(report))
+        assert result["status"] == "unavailable"
+        assert result["lineCoverage"] is None
+
+
 def test_parse_coverage_json_rejects_invalid_structure() -> None:
     for text in ("不是 JSON", "[]", '{"foo": 1}', '{"files": []}'):
         with pytest.raises(ValueError) as exc:
