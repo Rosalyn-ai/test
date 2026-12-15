@@ -310,6 +310,15 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         assert analysis.status_code == 200, analysis.text
         assert analysis.json()["data"]["aiStatus"] == "succeeded"
         assert analysis.json()["data"]["data"]["aiModel"] == "report-test-model"
+        for export_format, media_type, signature in (
+            ("pdf", "application/pdf", b"%PDF-"),
+            ("png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ):
+            exported = client.get(f"/api/v1/runs/{run_id}/report/export", params={"format": export_format})
+            assert exported.status_code == 200, exported.text[:200]
+            assert exported.headers["content-type"] == media_type
+            assert exported.headers["content-disposition"].endswith(f'.{export_format}"')
+            assert exported.content.startswith(signature)
         from datetime import datetime
 
         from app.modules.testing.artifacts import ArtifactStore

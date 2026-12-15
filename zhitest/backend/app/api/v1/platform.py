@@ -476,14 +476,20 @@ def export_report(
     if format in {"pdf", "png"}:
         from app.modules.report_export import render_pdf, render_png
 
+        try:
+            content = render_pdf(envelope) if format == "pdf" else render_png(envelope)
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] not in {"reportlab", "PIL"}:
+                raise
+            raise AppError(503, "REPORT_EXPORT_UNAVAILABLE", "报告导出组件缺失，请安装后端依赖后重试") from exc
         if format == "pdf":
             return Response(
-                content=render_pdf(envelope),
+                content=content,
                 media_type="application/pdf",
                 headers={"Content-Disposition": f'attachment; filename="zhitest-report-{str(run_id)[:8]}.pdf"'},
             )
         return Response(
-            content=render_png(envelope),
+            content=content,
             media_type="image/png",
             headers={"Content-Disposition": f'attachment; filename="zhitest-report-{str(run_id)[:8]}.png"'},
         )
