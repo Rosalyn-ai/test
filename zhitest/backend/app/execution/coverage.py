@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from app.modules.testing.service import assert_base_url_allowed
+from app.execution.ssrf import send_checked
 
 MAX_FILES = 200
 MAX_MESSAGE = 200
@@ -83,11 +83,10 @@ def collect_coverage(
     if not target:
         return _unavailable(None, "未配置覆盖率采集地址")
     try:
-        assert_base_url_allowed(target)
         with httpx.Client(
             timeout=COVERAGE_TIMEOUT_SECONDS, trust_env=False, transport=transport
         ) as client:
-            response = client.get(target)
+            response = send_checked(client, "GET", target)
         if response.status_code != 200:
             return _unavailable(target, f"覆盖率接口返回 {response.status_code}")
         try:

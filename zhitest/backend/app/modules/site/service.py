@@ -21,9 +21,8 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.clock import utcnow
-from app.core.config import get_settings
 from app.core.errors import AppError
-from app.execution.ssrf import assert_target_allowed
+from app.execution.ssrf import assert_target_allowed, send_checked
 from app.models.platform import ProjectEnvironment
 from app.models.user import User
 from app.modules.audit.service import write_audit
@@ -104,13 +103,11 @@ def parse_site_url(url: str) -> str:
 
 
 def _client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
-    settings = get_settings()
     return httpx.Client(
         timeout=REQUEST_TIMEOUT,
         follow_redirects=False,
-        # 不走宿主系统代理（与执行器一致），需要时显式配置 ZHITEST_GITHUB_PROXY
+        # 连接使用已校验的目标 IP。
         trust_env=False,
-        proxy=settings.github_proxy or None,
         transport=transport,
     )
 
@@ -123,9 +120,8 @@ def _follow_redirects(
     current = start_url
     chain: list[dict[str, Any]] = []
     for _ in range(MAX_REDIRECTS + 1):
-        assert_target_allowed(current)
         try:
-            response = client.get(current)
+            response = send_checked(client, "GET", current)
         except httpx.HTTPError as exc:
             raise AppError(502, "UPSTREAM_ERROR", f"访问站点失败：{type(exc).__name__}") from exc
         if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
@@ -143,8 +139,7 @@ def _follow_redirects(
 
 def _fetch_quiet(client: httpx.Client, url: str) -> httpx.Response | None:
     try:
-        assert_target_allowed(url)
-        return client.get(url)
+        return send_checked(client, "GET", url)
     except (httpx.HTTPError, AppError):
         return None
 
@@ -268,7 +263,7 @@ def _fetch_spec(client: httpx.Client, base_url: str, spec_path: str) -> str:
     target = urljoin(base_url, "/" + spec_path.lstrip("/"))
     assert_target_allowed(target)
     try:
-        response = client.get(target)
+        response = send_checked(client, "GET", target)
     except httpx.HTTPError as exc:
         raise AppError(502, "UPSTREAM_ERROR", f"拉取接口定义失败：{type(exc).__name__}") from exc
     if response.status_code >= 400:
