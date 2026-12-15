@@ -79,6 +79,28 @@ function ProjectDetail({ projectId }: { projectId: string }) {
   const [openApiUrl, setOpenApiUrl] = useState("");
   const [openApiLoading, setOpenApiLoading] = useState(false);
   const [previewText, setPreviewText] = useState("");
+  const [previewDocument, setPreviewDocument] = useState<string | null>(null);
+  const [notice, setNotice] = useState("");
+
+  function clearPreview() {
+    setPreviewDocument(null);
+    setPreviewText("");
+    setNotice("");
+    setActionError(null);
+  }
+
+  function showPreview(document: string, data: Awaited<ReturnType<typeof previewOpenApi>>["data"]) {
+    setPreviewText(formatOpenApiPreview(data));
+    setPreviewDocument(data.errors.length ? null : document);
+  }
+
+  function imported(result: { saved: number; disabled: number }, extra = "") {
+    clearPreview();
+    setNotice(`已保存 ${result.saved} 个接口，停用 ${result.disabled} 个接口${extra}`);
+    void queryClient.invalidateQueries({ queryKey: ["projects"] });
+    void queryClient.invalidateQueries({ queryKey: ["cases", projectId] });
+  }
+
   const [githubUrl, setGithubUrl] = useState("");
   const [githubResult, setGithubResult] = useState<GithubDetection | null>(null);
   const [githubBusy, setGithubBusy] = useState(false);
@@ -109,7 +131,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
   const loadContract = useMutation({
     mutationFn: () => loadDemoContract(projectId),
     onSuccess: async () => {
-      setActionError(null);
+      clearPreview();
       await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
       await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
     },
@@ -150,6 +172,9 @@ function ProjectDetail({ projectId }: { projectId: string }) {
     );
   }
   const project = query.data;
+  const archived = project.status === "archived";
+  const busy = openApiLoading || loadContract.isPending;
+  const canGenerate = !archived && project.endpointCount > 0;
   return (
     <div className="page-stack">
       <Space style={{ justifyContent: "space-between" }} wrap>
@@ -158,12 +183,14 @@ function ProjectDetail({ projectId }: { projectId: string }) {
         </Typography.Title>
         <Button onClick={() => navigate("/projects")}>返回列表</Button>
       </Space>
+      {archived && <Alert type="warning" showIcon message="项目已归档，接口和用例仅供查看。如需修改，请先在环境与成员中恢复项目。" />}
+      {notice && <Alert type="success" showIcon message={notice} />}
       {actionError ? <Alert type="error" showIcon message={actionError} /> : null}
       <Space wrap>
-        <Button onClick={() => loadContract.mutate()} loading={loadContract.isPending}>
+        <Button disabled={archived || busy} onClick={() => loadContract.mutate()} loading={loadContract.isPending}>
           载入演示契约
         </Button>
-        <Button type="primary" onClick={() => generate.mutate(undefined)} loading={generate.isPending}>
+        <Button type="primary" disabled={!canGenerate || busy} onClick={() => generate.mutate(undefined)} loading={generate.isPending}>
           生成测试草稿
         </Button>
         <Button onClick={() => navigate("/reviews")}>去审核</Button>
@@ -176,7 +203,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             try {
               const result = await checkTarget(projectId);
               setActionError(null);
-              setPreviewText(`目标 ${result.data.baseUrl} 通过检查`);
+              setNotice(`目标 ${result.data.baseUrl} 通过检查`);
             } catch (error) {
               setActionError(errorText(error));
             }
@@ -191,21 +218,22 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             aria-label="OpenAPI 文件 URL"
             placeholder="https://example.com/openapi.yaml"
             value={openApiUrl}
-            disabled={openApiLoading}
-            onChange={(event) => setOpenApiUrl(event.target.value)}
+            disabled={busy}
+            onChange={(event) => {
+              clearPreview();
+              setOpenApiUrl(event.target.value);
+            }}
           />
           <Button
-            disabled={!openApiUrl.trim()}
-            loading={openApiLoading}
+            disabled={busy || !openApiUrl.trim()}
             onClick={async () => {
+              clearPreview();
               setOpenApiLoading(true);
               setOpenApiText("");
-              setPreviewText("");
-              setActionError(null);
               try {
                 const { data } = await previewOpenApiUrl(projectId, openApiUrl.trim());
                 setOpenApiText(data.document);
-                setPreviewText(formatOpenApiPreview(data));
+                showPreview(data.document, data);
               } catch (error) {
                 setActionError(errorText(error));
               } finally {
@@ -216,16 +244,29 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             从 URL 读取并预览
           </Button>
         </Space.Compact>
-        <Input.TextArea rows={6} value={openApiText} onChange={(event) => setOpenApiText(event.target.value)} placeholder="粘贴 JSON 或 YAML" />
-        <Space style={{ marginTop: 12 }}>
+        <Input.TextArea
+          rows={6}
+          value={openApiText}
+          disabled={busy}
+          onChange={(event) => {
+            clearPreview();
+            setOpenApiText(event.target.value);
+          }}
+          placeholder="粘贴 JSON 或 YAML"
+        />
+        <Space wrap style={{ marginTop: 12 }}>
           <Button
+            disabled={busy || !openApiText.trim()}
             onClick={async () => {
+              clearPreview();
+              setOpenApiLoading(true);
               try {
-                const result = await previewOpenApi(projectId, openApiText);
-                setActionError(null);
-                setPreviewText(formatOpenApiPreview(result.data));
+                const { data } = await previewOpenApi(projectId, openApiText);
+                showPreview(openApiText, data);
               } catch (error) {
                 setActionError(errorText(error));
+              } finally {
+                setOpenApiLoading(false);
               }
             }}
           >
@@ -233,16 +274,20 @@ function ProjectDetail({ projectId }: { projectId: string }) {
           </Button>
           <Button
             type="primary"
-            disabled={openApiLoading || !openApiText.trim()}
+            disabled={archived || busy || previewDocument !== openApiText}
             onClick={async () => {
+              if (previewDocument === null || previewDocument !== openApiText) return;
+              setOpenApiLoading(true);
               try {
-                const result = await confirmOpenApi(projectId, openApiText);
-                setActionError(null);
-                setPreviewText(`已保存 ${result.data.saved} 个接口`);
+                const result = await confirmOpenApi(projectId, previewDocument);
+                imported(result.data);
                 await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
                 await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
               } catch (error) {
+                clearPreview();
                 setActionError(errorText(error));
+              } finally {
+                setOpenApiLoading(false);
               }
             }}
           >
@@ -252,13 +297,28 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             aria-label="上传 OpenAPI 文件"
             type="file"
             accept=".json,.yaml,.yml"
+            disabled={busy}
             onChange={async (event) => {
               const file = event.target.files?.[0];
               if (!file) return;
-              setOpenApiText(await file.text());
+              event.target.value = "";
+              clearPreview();
+              setOpenApiText("");
+              setOpenApiLoading(true);
+              try {
+                setOpenApiText(await file.text());
+              } catch {
+                setActionError("无法读取文件，请重新选择。");
+              } finally {
+                setOpenApiLoading(false);
+              }
             }}
           />
+          {openApiLoading && <Typography.Text>正在处理…</Typography.Text>}
         </Space>
+        {!archived && openApiText.trim() && !previewText && !busy && (
+          <div><Typography.Text type="secondary">请先预览当前内容，核对接口变化和停用项后再确认。</Typography.Text></div>
+        )}
         {previewText ? <pre className="json-preview">{previewText}</pre> : null}
       </Card>
       <Card title="GitHub 项目接入">
@@ -306,7 +366,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             />
             <DetectionAnalysisAlert
               analysis={githubResult.analysis}
-              onGenerate={endpoints.data?.length ? (guidance) => generate.mutate(guidance) : undefined}
+              onGenerate={canGenerate ? (guidance) => generate.mutate(guidance) : undefined}
               generating={generate.isPending}
             />
             {githubResult.specCandidates.length === 0 ? (
@@ -324,11 +384,12 @@ function ProjectDetail({ projectId }: { projectId: string }) {
                         解析通过，{candidate.endpointCount} 个接口（OpenAPI {candidate.openapi ?? ""}）
                       </span>
                       <Button
+                        disabled={archived || busy}
                         onClick={async () => {
                           try {
                             const result = await importGithubSpec(projectId, githubResult.url, candidate.path, false);
                             setActionError(null);
-                            setPreviewText(`已导入 ${result.data.saved} 个接口`);
+                            imported(result.data);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
                             await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
                           } catch (error) {
@@ -339,13 +400,14 @@ function ProjectDetail({ projectId }: { projectId: string }) {
                         导入接口
                       </Button>
                       <Button
+                        disabled={archived || busy}
                         type="primary"
                         onClick={async () => {
                           try {
                             const guidance = githubResult.analysis?.status === "succeeded" ? githubResult.analysis.message : undefined;
                             const result = await importGithubSpec(projectId, githubResult.url, candidate.path, true, guidance);
                             setActionError(null);
-                            setPreviewText(`已导入 ${result.data.saved} 个接口，用例生成任务已入队`);
+                            imported(result.data, `，用例生成任务已入队`);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
                             await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
                             if (result.data.generationTaskId) setTaskId(result.data.generationTaskId);
@@ -429,7 +491,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             </Card>
             <DetectionAnalysisAlert
               analysis={siteResult.analysis}
-              onGenerate={endpoints.data?.length ? (guidance) => generate.mutate(guidance) : undefined}
+              onGenerate={canGenerate ? (guidance) => generate.mutate(guidance) : undefined}
               generating={generate.isPending}
             />
             {siteResult.specCandidates.filter((item) => item.parseOk).length === 0 ? (
@@ -447,12 +509,13 @@ function ProjectDetail({ projectId }: { projectId: string }) {
                         解析通过，{candidate.endpointCount} 个接口（OpenAPI {candidate.openapi ?? ""}）
                       </span>
                       <Button
+                        disabled={archived || busy}
                         onClick={async () => {
                           try {
                             const result = await importSiteSpec(projectId, siteResult.url, candidate.path, false, updateBaseUrl);
                             setActionError(null);
                             const extra = result.data.baseUrlUpdated ? `；执行目标已更新为 ${result.data.scan.finalUrl}` : "";
-                            setPreviewText(`已导入 ${result.data.saved} 个接口，站点扫描摘要已保存${extra}`);
+                            imported(result.data, `，站点扫描摘要已保存${extra}`);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
                             await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
                           } catch (error) {
@@ -463,6 +526,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
                         导入接口
                       </Button>
                       <Button
+                        disabled={archived || busy}
                         type="primary"
                         onClick={async () => {
                           try {
@@ -470,7 +534,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
                             const result = await importSiteSpec(projectId, siteResult.url, candidate.path, true, updateBaseUrl, guidance);
                             setActionError(null);
                             const extra = result.data.baseUrlUpdated ? `；执行目标已更新为 ${result.data.scan.finalUrl}` : "";
-                            setPreviewText(`已导入 ${result.data.saved} 个接口，用例生成任务已入队，站点扫描摘要已保存${extra}`);
+                            imported(result.data, `，用例生成任务已入队，站点扫描摘要已保存${extra}`);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
                             await queryClient.invalidateQueries({ queryKey: ["project", projectId] });
                             if (result.data.generationTaskId) setTaskId(result.data.generationTaskId);
@@ -507,11 +571,12 @@ function ProjectDetail({ projectId }: { projectId: string }) {
             : undefined}
         />
       ) : null}
-      <SourceSnapshotCard key={projectId} projectId={projectId} />
+      <SourceSnapshotCard key={projectId} projectId={projectId} archived={archived} />
       <Card title="接口">
         {(endpoints.data ?? []).length === 0 ? "尚未载入契约" : null}
         {(endpoints.data ?? []).map((item) => (
           <div key={item.id}>
+            {item.disabled && <Tag>已停用</Tag>}
             {item.method} {item.path} {item.summary}
           </div>
         ))}
@@ -529,8 +594,8 @@ function ProjectDetail({ projectId }: { projectId: string }) {
       </Card>
       <Space size="large" wrap>
         <Card>
-          <Statistic title="接口数" value={project.endpointCount} />
-          <div className="stat-note">来自已保存的接口契约</div>
+          <Statistic title="启用接口数" value={project.endpointCount} />
+          <div className="stat-note">已停用 {endpoints.data?.filter((item) => item.disabled).length ?? 0} 个接口</div>
         </Card>
         <Card>
           <Statistic title="用例数" value={project.caseCount} />

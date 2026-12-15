@@ -24,16 +24,18 @@ from app.core.config import Settings, _RUNTIME_OVERRIDES, get_settings, runtime_
 from app.core.security import hash_password
 from app.db.session import engine
 from app.models.audit import AuditLog
+from app.models.system_setting import SystemSetting
 from app.models.user import User
-from app.modules.system_settings.service import KEEP_SECRET
+from app.modules.system_settings.service import KEEP_SECRET, load_on_startup, report_model_settings
 from tests.helpers import login
 
 SETTINGS_URL = "/api/v1/settings"
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings() -> Generator[None, None, None]:
+def isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
     """清理配置表与进程级运行时覆盖，避免污染其他测试文件。"""
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "test-only-master-for-settings-123456789")
     saved = dict(_RUNTIME_OVERRIDES)
 
     def reset() -> None:
@@ -287,3 +289,65 @@ def test_audit_endpoint_lists_changes(client: TestClient) -> None:
     actions = [item["action"] for item in client.get(f"{SETTINGS_URL}/audit").json()["data"]["items"]]
     assert "settings.update" in actions
     assert "settings.reset" in actions
+
+
+def test_secret_encrypted_and_worker_can_read(client: TestClient, db_session: Session) -> None:
+    login(client)
+    marker = "model-secret-in-tests-only"
+    assert _put(client, {"llm.apiKey": marker}).status_code == 200
+    row = db_session.scalar(select(SystemSetting).where(SystemSetting.key == "llm.apiKey"))
+    assert row and isinstance(row.value, dict) and marker not in str(row.value)
+    assert report_model_settings(db_session).llm_api_key == marker
+    assert get_settings().llm_api_key == marker
+    assert _put(client, {"llm.apiKey": marker}).status_code == 200
+    assert len(_audits(db_session, "settings.update")) == 1
+
+
+def test_startup_migrates_old_secret_once(db_session: Session) -> None:
+    db_session.add(SystemSetting(key="llm.apiKey", value="legacy-test-value"))
+    db_session.commit()
+    load_on_startup()
+    db_session.expire_all()
+    row = db_session.scalar(select(SystemSetting).where(SystemSetting.key == "llm.apiKey"))
+    assert row and isinstance(row.value, dict)
+    encrypted = row.value
+    assert report_model_settings(db_session).llm_api_key == "legacy-test-value"
+    load_on_startup()
+    db_session.refresh(row)
+    assert encrypted == row.value
+
+
+def test_missing_master_does_not_persist_secret(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "")
+    get_settings.cache_clear()
+    login(client)
+    assert _put(client, {"llm.apiKey": "no-plaintext", "llm.model": "changed"}).status_code == 422
+    assert db_session.scalar(select(SystemSetting)) is None
+    assert not _audits(db_session, "settings.update")
+
+
+def test_noop_updates_do_not_create_overrides_or_audits(client: TestClient, db_session: Session) -> None:
+    login(client)
+    changes = {"limits.logLevel": Settings().log_level, "limits.sessionTtlSeconds": 3600}
+    for _ in range(2):
+        items = _items(_put(client, changes))
+        assert items["limits.logLevel"]["source"] == "environment"
+    _put(client, {"llm.apiKey": ""})
+    audits = _audits(db_session, "settings.update")
+    assert len(audits) == 1
+    assert audits[0].detail == {"keys": ["limits.sessionTtlSeconds"]}
+
+
+def test_wrong_deployment_key_never_returns_ciphertext_as_model_key(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.errors import AppError
+
+    login(client)
+    assert _put(client, {"llm.apiKey": "dummy-key-only"}).status_code == 200
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "a-different-deployment-key-for-testing")
+    with pytest.raises(AppError) as error:
+        report_model_settings(db_session)
+    assert error.value.code == "SETTINGS_KEY_ERROR"

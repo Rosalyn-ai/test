@@ -25,7 +25,7 @@ from app.models.testing import (
 from app.models.user import User
 from app.modules.ai.demo_contract import DEMO_CONTRACT
 from app.modules.audit.service import write_audit
-from app.modules.projects.service import get_owned_project
+from app.modules.projects.service import get_owned_project, get_writable_project
 
 METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -62,7 +62,7 @@ def pass_rate(passed: int, assertion_failed: int) -> tuple[float | None, str]:
 
 
 def load_demo_contract(db: Session, user: User, project_id: uuid.UUID, ip: str | None) -> list[ApiEndpoint]:
-    project = get_owned_project(db, user, project_id)
+    project = get_writable_project(db, user, project_id)
     created: list[ApiEndpoint] = []
     for item in DEMO_CONTRACT:
         method = str(item["method"])
@@ -106,6 +106,7 @@ def endpoint_payload(endpoint: ApiEndpoint) -> dict[str, object]:
         "id": str(endpoint.id),
         "projectId": str(endpoint.project_id),
         "specVersion": endpoint.spec_version,
+        "disabled": endpoint.disabled,
         "method": endpoint.method,
         "path": endpoint.path,
         "summary": endpoint.summary,
@@ -125,7 +126,7 @@ def list_endpoints(db: Session, user: User, project_id: uuid.UUID) -> list[ApiEn
 def create_generation_task(
     db: Session, user: User, project_id: uuid.UUID, ip: str | None, *, detection_guidance: str | None = None
 ) -> GenerationTask:
-    project = get_owned_project(db, user, project_id)
+    project = get_writable_project(db, user, project_id)
     endpoints = list(
         db.scalars(
             select(ApiEndpoint).where(ApiEndpoint.project_id == project.id, ApiEndpoint.disabled.is_(False))
@@ -160,6 +161,7 @@ def create_generation_task(
         detail={"endpointCount": len(endpoints), "provider": provider_name, "model": model_name},
         ip=ip,
     )
+    db.flush()  # autoflush=False，创建响应必须已能读到全部目标。
     return task
 
 
@@ -291,14 +293,19 @@ def list_cases(db: Session, user: User, project_id: uuid.UUID, review_status: st
     return rows
 
 
-def get_version_for_user(db: Session, user: User, version_id: uuid.UUID) -> TestCaseVersion:
+def get_version_for_user(
+    db: Session, user: User, version_id: uuid.UUID, *, for_update: bool = False
+) -> TestCaseVersion:
     version = db.get(TestCaseVersion, version_id)
     if version is None:
         raise AppError(404, "NOT_FOUND", "资源不存在")
     case = db.get(TestCase, version.case_id)
     if case is None:
         raise AppError(404, "NOT_FOUND", "资源不存在")
-    get_owned_project(db, user, case.project_id)
+    if for_update:
+        get_writable_project(db, user, case.project_id)
+    else:
+        get_owned_project(db, user, case.project_id)
     return version
 
 
@@ -427,7 +434,7 @@ def submit_review(
     pytest_code: str | None = None,
     declared_variables: list[str] | None = None,
 ) -> TestCaseVersion:
-    version = get_version_for_user(db, user, version_id)
+    version = get_version_for_user(db, user, version_id, for_update=True)
     _require_latest(db, version)
     if version.review_status not in {"draft", "rejected"}:
         raise AppError(409, "CONFLICT", "当前状态不能提交审核")
@@ -452,7 +459,7 @@ def approve_version(
     pytest_code: str | None = None,
     declared_variables: list[str] | None = None,
 ) -> TestCaseVersion:
-    version = get_version_for_user(db, user, version_id)
+    version = get_version_for_user(db, user, version_id, for_update=True)
     _require_latest(db, version)
     if version.review_status != "pending_review":
         raise AppError(409, "CONFLICT", "只有待审核用例可以通过")
@@ -481,7 +488,7 @@ def reject_version(db: Session, user: User, version_id: uuid.UUID, reason: str, 
     text = reason.strip()
     if not text:
         raise AppError(422, "VALIDATION_ERROR", "驳回必须填写原因")
-    version = get_version_for_user(db, user, version_id)
+    version = get_version_for_user(db, user, version_id, for_update=True)
     _require_latest(db, version)
     if version.review_status != "pending_review":
         raise AppError(409, "CONFLICT", "只有待审核用例可以驳回")
@@ -563,7 +570,7 @@ def edit_version(
     EXECUTABLE_FIELDS）任一变化时，新增 version_number+1 的版本，原 confirmed
     版本的新版本置为 pending_review，其余状态置为 draft。
     """
-    current = get_version_for_user(db, user, version_id)
+    current = get_version_for_user(db, user, version_id, for_update=True)
     _require_latest(db, current)
     if current.method == "PYTEST" and (method is not None or body is not None or relative_path is not None):
         raise AppError(422, "INVALID_SOURCE_CASE", "源码测试所属快照和路径不可修改")
@@ -703,7 +710,13 @@ def edit_version(
 
 def executable_versions(db: Session, project_id: uuid.UUID) -> list[TestCaseVersion]:
     chosen: list[TestCaseVersion] = []
+    disabled_cases = set(db.scalars(
+        select(TestCase.id).join(ApiEndpoint, TestCase.endpoint_id == ApiEndpoint.id)
+        .where(TestCase.project_id == project_id, ApiEndpoint.disabled.is_(True))
+    ))
     for version in latest_versions(db, project_id):
+        if version.case_id in disabled_cases:
+            continue
         if version.method != "PYTEST" and version.review_status == "confirmed" and version.enabled and version.assertions:
             chosen.append(version)
     return chosen
@@ -756,6 +769,12 @@ def _create_run_body(
         raise AppError(409, "RUN_IN_PROGRESS", "该项目已有未结束的执行任务")
     if not versions:
         raise AppError(422, "VALIDATION_ERROR", "没有已确认且带断言的用例可执行")
+    if suite_id is not None and db.scalar(
+        select(TestCase.id).join(ApiEndpoint, TestCase.endpoint_id == ApiEndpoint.id)
+        .where(TestCase.id.in_([item.case_id for item in versions]), ApiEndpoint.disabled.is_(True))
+        .limit(1)
+    ):
+        raise AppError(422, "VALIDATION_ERROR", "用例集包含已停用接口，请先更新用例集")
     writes = [item for item in versions if item.method in WRITE_METHODS]
     if writes and not confirm_writes:
         raise AppError(
@@ -1165,6 +1184,12 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
             if target is None or endpoint is None or project is None:
                 last_error = "接口不存在"
                 break
+            db.refresh(project)
+            db.refresh(endpoint)
+            if project.status == "archived" or endpoint.disabled:
+                last_error = "项目已归档或接口已停用"
+                break
+            spec_version = endpoint.spec_version
             target.attempts += 1
             db.commit()
             try:
@@ -1175,6 +1200,13 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
                 accepted, errors = partition_generated_cases(list(drafted or []), endpoint.contract)
                 if not accepted:
                     raise ValueError("；".join(errors) if errors else "生成结果为空")
+                # 等待模型期间不占用项目锁，落库前再次校验资产版本和归档状态。
+                db.refresh(project, with_for_update=True)
+                db.refresh(endpoint)
+                if project.status == "archived" or endpoint.disabled or endpoint.spec_version != spec_version:
+                    last_error = "生成期间项目已归档或接口已变更，请重新生成"
+                    db.rollback()
+                    break
                 for item in accepted:
                     _store_draft(db, project, endpoint, item, task)
                 current = db.get(GenerationTarget, target_id)

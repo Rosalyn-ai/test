@@ -26,7 +26,7 @@ from app.modules.analysis.target_tree import (
 )
 from app.modules.audit.service import write_audit
 from app.modules.github import service as github_service
-from app.modules.projects.service import get_owned_project
+from app.modules.projects.service import get_owned_project, get_writable_project
 
 MAX_SKIPPED = 20
 DEFAULT_MAX_FILES = 200
@@ -56,7 +56,9 @@ def build_target_tree(
     parsed = github_service.parse_github_url(repo_url)
     owner = parsed["owner"]
     repo = parsed["repo"]
-    pinned_ref = (ref or "").strip() or str(github_service.repo_meta(owner, repo)["defaultBranch"] or "main")
+    pinned_ref = (ref or "").strip() or github_service.resolve_ref(
+        parsed, str(github_service.repo_meta(owner, repo)["defaultBranch"] or "main")
+    )
 
     candidates = [path for path in github_service.repo_tree(owner, repo, pinned_ref) if is_analyzable(path)]
     candidates = sorted(set(candidates))[:_file_limit(max_files)]
@@ -131,6 +133,7 @@ def _store_tree(
     warning: str | None,
     source: dict[str, str],
 ) -> dict[str, Any]:
+    project = get_writable_project(db, user, project.id)
     analysis = analyze_sources(files)
     endpoints = [
         {"id": str(item.id), "method": item.method, "path": item.path}

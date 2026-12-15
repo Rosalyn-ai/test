@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlencode
 
 import httpx
 
@@ -55,14 +55,14 @@ def parse_github_url(url: str) -> dict[str, str]:
     text = (url or "").strip()
     if not text:
         raise AppError(422, "VALIDATION_ERROR", "请输入 GitHub 仓库网址")
-    match = _URL_RE.match(text)
+    match = _URL_RE.match(text.split("#", 1)[0].split("?", 1)[0])
     if match is None or match.group("host").lower() not in GITHUB_HOSTS:
         raise AppError(422, "VALIDATION_ERROR", "只支持 github.com 的仓库网址")
     return {
         "owner": match.group("owner"),
         "repo": match.group("repo").removesuffix(".git"),
-        "ref": match.group("ref") or "",
-        "path": (match.group("path") or "").lstrip("/"),
+        "ref": unquote(match.group("ref") or ""),
+        "path": unquote((match.group("path") or "").strip("/")),
     }
 
 
@@ -90,7 +90,7 @@ def _check_response(response: httpx.Response) -> None:
         raise AppError(502, "UPSTREAM_ERROR", f"GitHub API 返回 {response.status_code}")
 
 
-def _get_json(client: httpx.Client, path: str) -> dict[str, Any]:
+def _get_json(client: httpx.Client, path: str) -> Any:
     try:
         response = client.get(API_BASE + path)
     except httpx.HTTPError as exc:
@@ -116,9 +116,27 @@ def repo_meta(owner: str, repo: str) -> dict[str, Any]:
     }
 
 
+def resolve_ref(parsed: dict[str, str], default: str) -> str:
+    """tree/分支名/目录存在歧义。只查询匹配的分支前缀，按完整路径段取最长匹配。"""
+    ref = parsed["ref"]
+    if not ref:
+        return default
+    if not parsed["path"] or "/" in ref:
+        return ref
+    prefix = f"/repos/{parsed['owner']}/{parsed['repo']}/git/matching-refs/heads/"
+    with _client() as client:
+        rows = _get_json(client, prefix + quote(ref, safe=""))
+    if not isinstance(rows, list):
+        raise AppError(502, "UPSTREAM_ERROR", "GitHub 分支列表格式错误")
+    tail = f"{ref}/{parsed['path']}"
+    candidates = (str(row.get("ref", "")).removeprefix("refs/heads/") for row in rows)
+    matches = (name for name in candidates if name and (tail == name or tail.startswith(name + "/")))
+    return max(matches, key=len, default=ref)  # 仍支持普通标签或提交 SHA
+
+
 def repo_tree(owner: str, repo: str, ref: str) -> list[str]:
     with _client() as client:
-        data = _get_json(client, f"/repos/{owner}/{repo}/git/trees/{ref}?recursive=1")
+        data = _get_json(client, f"/repos/{owner}/{repo}/git/trees/{quote(ref, safe='')}?recursive=1")
     if data.get("truncated"):
         logger.warning("github tree truncated for %s/%s", owner, repo)
     paths: list[str] = []
@@ -163,7 +181,8 @@ def fetch_file(owner: str, repo: str, ref: str, path: str) -> str:
     import base64
 
     with _client() as client:
-        data = _get_json(client, f"/repos/{owner}/{repo}/contents/{path}?ref={ref}")
+        query = urlencode({"ref": ref})
+        data = _get_json(client, f"/repos/{owner}/{repo}/contents/{quote(path)}?{query}")
     if str(data.get("encoding") or "") != "base64" or data.get("content") is None:
         raise AppError(422, "VALIDATION_ERROR", f"{path} 不是可读取的文本文件")
     if int(data.get("size") or 0) > MAX_FILE_SIZE:
@@ -181,7 +200,7 @@ def detect_project(url: str) -> dict[str, Any]:
     parsed = parse_github_url(url)
     owner, repo = parsed["owner"], parsed["repo"]
     meta = repo_meta(owner, repo)
-    ref = parsed["ref"] or meta["defaultBranch"]
+    ref = resolve_ref(parsed, meta["defaultBranch"])
     paths = repo_tree(owner, repo, ref)
 
     from app.modules.ai.openapi_parser import parse_openapi_document
@@ -216,7 +235,7 @@ def import_spec(db: Any, user: Any, project_id: Any, url: str, spec_path: str, i
 
     parsed = parse_github_url(url)
     meta = repo_meta(parsed["owner"], parsed["repo"])
-    ref = parsed["ref"] or meta["defaultBranch"]
+    ref = resolve_ref(parsed, meta["defaultBranch"])
     raw = fetch_file(parsed["owner"], parsed["repo"], ref, spec_path)
     from app.modules.platform.service import confirm_openapi
 

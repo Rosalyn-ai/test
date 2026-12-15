@@ -412,7 +412,7 @@ def test_preview_preserves_parameters_body_and_responses(client: TestClient) -> 
 @pytest.mark.parametrize(
     ("raw", "keyword"),
     [
-        (_yaml(SWAGGER_2_DOCUMENT), "OpenAPI 3.x"),
+        (_json({"openapi": "1.0", "paths": {}}), "OpenAPI 3.x"),
         (_json({"hello": "world"}), "OpenAPI 3.x"),
         ("   ", "文档为空"),
         ("一份普通说明文本，不是接口文档", "OpenAPI 文档必须是对象"),
@@ -444,8 +444,9 @@ def test_preview_reports_bad_refs_instead_of_dropping(client: TestClient) -> Non
     assert any(error["loc"].startswith("paths.") for error in data["errors"])
 
     confirmed = _confirm(client, project_id, _yaml(CONTRACT_WITH_BAD_REFS))
-    assert confirmed.status_code == 200, confirmed.text
-    assert confirmed.json()["data"]["errors"] == data["errors"]
+    assert confirmed.status_code == 422, confirmed.text
+    assert confirmed.json()["details"] == data["errors"]
+    assert _endpoints(client, project_id) == []
 
 
 def test_single_import_limit_is_300_endpoints(client: TestClient) -> None:
@@ -474,7 +475,7 @@ def test_reimport_same_method_path_creates_new_version_not_overwrite(
 
     changed = _confirm(client, project_id, _yaml(CONTRACT_V2))
     assert changed.status_code == 200, changed.text
-    assert changed.json()["data"]["saved"] == 3
+    assert changed.json()["data"]["saved"] == 1  # 仅 /items 发生变化
     assert changed.json()["data"]["disabled"] == 0
 
     after = {item["path"]: item for item in _endpoints(client, project_id)}
@@ -501,8 +502,11 @@ def test_reimport_marks_missing_endpoints_disabled(client: TestClient, db_sessio
 
     reduced = _confirm(client, project_id, _yaml(CONTRACT_MISSING_ONE))
     assert reduced.status_code == 200, reduced.text
-    assert reduced.json()["data"]["saved"] == 2
+    assert reduced.json()["data"]["saved"] == 0  # 其余接口无变更
     assert reduced.json()["data"]["disabled"] == 1
+    listed = _endpoints(client, project_id)
+    assert [item["path"] for item in listed if item["disabled"]] == ["/items/{itemId}"]
+    assert client.get(f"{API}/projects/{project_id}").json()["data"]["endpointCount"] == 2
 
     db_session.expire_all()
     rows = db_session.scalars(
@@ -532,10 +536,12 @@ def test_reimport_marks_confirmed_cases_pending_review_and_blocks_execution(
 
     drafts = _cases(client, project_id, "draft")
     assert drafts
-    chosen = drafts[:2]
+    # 只有 /items 发生变化。只确认该接口，避免其他仍可执行的用例干扰阻断断言。
+    chosen = [item for item in drafts if item["relativePath"] == "/items"]
+    assert chosen
     for item in chosen:
         _approve(client, item["id"])
-    assert len(_cases(client, project_id, "confirmed")) == 2
+    assert len(_cases(client, project_id, "confirmed")) == len(chosen)
 
     changed = _confirm(client, project_id, _yaml(CONTRACT_V2))
     assert changed.status_code == 200, changed.text
@@ -565,7 +571,7 @@ def test_reimport_marks_confirmed_cases_pending_review_and_blocks_execution(
         .select_from(CaseVersion)
         .where(CaseVersion.review_status == "confirmed")
     )
-    assert confirmed_versions == 2, "旧版本应完整保留，只是不再作为最新可执行版本"
+    assert confirmed_versions == len(chosen), "旧版本应完整保留，只是不再作为最新可执行版本"
 
 
 def test_generation_task_requires_contract_and_returns_async_task(
@@ -588,7 +594,8 @@ def test_generation_task_requires_contract_and_returns_async_task(
     assert polled.status_code == 200, polled.text
     detail = polled.json()["data"]
     assert detail["id"] == task["id"]
-    assert detail["targetCount"] == 3
+    assert task["targetCount"] == detail["targetCount"] == 3
+    assert {t["id"] for t in task["targets"]} == {t["id"] for t in detail["targets"]}
     assert len(detail["targets"]) == 3
     assert all(target["status"] == "queued" for target in detail["targets"])
 
@@ -678,6 +685,61 @@ def test_archived_project_assets_are_readonly_for_execution(
     assert run.status_code == 409, run.text
     assert run.json()["code"] == "ARCHIVED"
     assert "归档" in run.json()["message"]
+
+
+class TestAssetAcceptance:
+    def test_generation_create_response_reports_target_count(self, client: TestClient) -> None:
+        project_id = _project(client)
+        _import_v1(client, project_id)
+        created = client.post(f"{API}/projects/{project_id}/generation-tasks")
+        assert created.status_code == 202, created.text
+        assert created.json()["data"]["targetCount"] == 3
+        assert len(created.json()["data"]["targets"]) == 3
+
+    def test_archived_project_rejects_import_and_generation(self, client: TestClient) -> None:
+        project_id = _project(client)
+        _import_v1(client, project_id)
+        assert client.post(f"{API}/projects/{project_id}/archive").status_code == 200
+
+        imported = _confirm(client, project_id, _yaml(CONTRACT_V2))
+        assert imported.status_code == 409, imported.text
+        assert imported.json()["code"] == "ARCHIVED"
+        generated = client.post(f"{API}/projects/{project_id}/generation-tasks")
+        assert generated.status_code == 409, generated.text
+        assert generated.json()["code"] == "ARCHIVED"
+        assert client.post(f"{API}/projects/{project_id}/contract/demo").status_code == 409
+        assert len(_endpoints(client, project_id)) == 3, "只读查看仍应可用"
+
+    def test_unsupported_body_and_method_are_reported(self, client: TestClient) -> None:
+        project_id = _project(client)
+        response = _preview(client, project_id, _yaml(CONTRACT_WITH_UNSUPPORTED))
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        reported = " ".join(
+            str(item.get("msg", "")) for item in data["errors"] + data["warnings"]
+        )
+        assert "xml" in reported.lower(), reported
+        assert "head" in reported.lower(), reported
+        assert _confirm(client, project_id, _yaml(CONTRACT_WITH_UNSUPPORTED)).status_code == 422
+
+    def test_swagger_2_document_is_supported(self, client: TestClient) -> None:
+        project_id = _project(client)
+        response = _preview(client, project_id, _yaml(SWAGGER_2_DOCUMENT))
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["endpoints"][0]["path"] == "/items"
+
+    def test_reimport_reports_added_changed_missing_diff(self, client: TestClient) -> None:
+        project_id = _project(client)
+        _import_v1(client, project_id)
+        response = client.post(
+            f"{API}/projects/{project_id}/openapi/preview",
+            json={"document": _yaml(CONTRACT_V2)},
+        )
+        assert response.status_code == 200, response.text
+        diff = response.json()["data"].get("diff")
+        assert diff is not None, "预览需返回差异提示"
+        assert {"added", "changed", "missing"} <= set(diff)
+        assert len(diff["changed"]) >= 1
 
 
 @pytest.mark.xfail(
@@ -812,44 +874,6 @@ class TestAssetAcceptanceGaps:
         data = response.json()["data"]
         assert {"status", "progress", "msg"} <= set(data)
 
-    def test_generation_create_response_reports_target_count(self, client: TestClient) -> None:
-        project_id = _project(client)
-        _import_v1(client, project_id)
-        created = client.post(f"{API}/projects/{project_id}/generation-tasks")
-        assert created.status_code == 202, created.text
-        assert created.json()["data"]["targetCount"] == 3
-        assert len(created.json()["data"]["targets"]) == 3
-
-    def test_archived_project_rejects_import_and_generation(self, client: TestClient) -> None:
-        project_id = _project(client)
-        _import_v1(client, project_id)
-        assert client.post(f"{API}/projects/{project_id}/archive").status_code == 200
-
-        imported = _confirm(client, project_id, _yaml(CONTRACT_V2))
-        assert imported.status_code == 409, imported.text
-        assert imported.json()["code"] == "ARCHIVED"
-        generated = client.post(f"{API}/projects/{project_id}/generation-tasks")
-        assert generated.status_code == 409, generated.text
-        assert generated.json()["code"] == "ARCHIVED"
-        assert len(_endpoints(client, project_id)) == 3, "只读查看仍应可用"
-
-    def test_unsupported_body_and_method_are_reported(self, client: TestClient) -> None:
-        project_id = _project(client)
-        response = _preview(client, project_id, _yaml(CONTRACT_WITH_UNSUPPORTED))
-        assert response.status_code == 200, response.text
-        data = response.json()["data"]
-        reported = " ".join(
-            str(item.get("msg", "")) for item in data["errors"] + data["warnings"]
-        )
-        assert "xml" in reported.lower(), reported
-        assert "head" in reported.lower(), reported
-
-    def test_swagger_2_document_is_supported(self, client: TestClient) -> None:
-        project_id = _project(client)
-        response = _preview(client, project_id, _yaml(SWAGGER_2_DOCUMENT))
-        assert response.status_code == 200, response.text
-        assert response.json()["data"]["endpoints"][0]["path"] == "/items"
-
     def test_missing_servers_prompts_base_url(self, client: TestClient) -> None:
         project_id = _project(client)
         document = {key: value for key, value in CONTRACT_V1.items() if key != "servers"}
@@ -901,19 +925,6 @@ class TestAssetAcceptanceGaps:
         detail = client.get(f"{API}/projects/{project_id}/endpoints/{api_id}")
         assert detail.status_code == 200, detail.text
         assert {"caseCount", "passRate"} <= set(detail.json()["data"])
-
-    def test_reimport_reports_added_changed_removed_diff(self, client: TestClient) -> None:
-        project_id = _project(client)
-        _import_v1(client, project_id)
-        response = client.post(
-            f"{API}/projects/{project_id}/openapi/preview",
-            json={"document": _yaml(CONTRACT_V2)},
-        )
-        assert response.status_code == 200, response.text
-        diff = response.json()["data"].get("diff")
-        assert diff is not None, "预览需返回差异提示"
-        assert {"added", "changed", "removed"} <= set(diff)
-        assert len(diff["changed"]) >= 1
 
     def test_source_asset_uses_static_analysis_only(self, client: TestClient) -> None:
         project_id = _project(client)

@@ -46,7 +46,7 @@ from app.modules.platform.service import (
     update_member_role,
     update_schedule,
 )
-from app.modules.projects.service import get_owned_project
+from app.modules.projects.service import get_owned_project, get_writable_project
 from app.modules.projects.snapshots import MAX_ARCHIVE_BYTES, save_snapshot, validate_archive
 from app.modules.testing.service import create_run, report_for_run, report_payload
 
@@ -140,6 +140,7 @@ async def upload_source_snapshot(
         payload.extend(chunk)
     archive = bytes(payload)
     stats = await run_in_threadpool(validate_archive, archive)
+    get_writable_project(db, user, project_id)
     return success(save_snapshot(db, project_id, archive, stats), "源码快照已保存")
 
 

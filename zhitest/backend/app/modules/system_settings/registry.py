@@ -48,7 +48,7 @@ SPECS: tuple[SettingSpec, ...] = (
         field="llm_api_key",
         value_type="str",
         secret=True,
-        description="展示时脱敏；以明文写入 system_settings 表，留空则回退到环境变量",
+        description="保存前需配置 ZHITEST_SECRET_KEY，数据库加密存储。留空则回退到环境变量",
     ),
     SettingSpec(
         key="limits.sessionTtlSeconds",

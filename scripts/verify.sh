@@ -17,6 +17,8 @@ export ZHITEST_ADMIN_USERNAME=admin
 export ZHITEST_ADMIN_PASSWORD=Admin_Pass_123
 export ZHITEST_LOG_LEVEL=WARNING
 alembic upgrade head
-pytest -q
+python -m pytest -q
+python -m pytest -q -p tests.conftest ../../test_assets.py
+(cd "$ROOT" && python -m pytest -q test/test_match)
 cd "$ROOT/zhitest/frontend"
 npm run build

@@ -10,13 +10,17 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import logging
 from typing import Any
 
+from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
+from app.core.errors import AppError
 from app.models.system_setting import SystemSetting
 from app.modules.system_settings.registry import (
     BY_KEY,
@@ -30,27 +34,43 @@ logger = logging.getLogger("zhitest.settings")
 KEEP_SECRET = "__KEEP__"
 
 
+def _secret_cipher() -> Fernet:
+    # 与会话签名用途隔离。API 和独立 Worker 使用同一份部署密钥。
+    master = Settings().secret_key.strip()
+    if len(master) < 32:
+        raise ValueError("保存模型密钥前请配置至少 32 位随机 ZHITEST_SECRET_KEY，或使用 ZHITEST_LLM_API_KEY")
+    key = hmac.digest(master.encode(), b"zhitest:system_settings:llm.apiKey:v1", "sha256")
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def _seal(value: str) -> dict[str, str]:
+    return {"fernet_v1": _secret_cipher().encrypt(value.encode()).decode("ascii")}
+
+
+def _value(row: SystemSetting) -> Any:
+    if row.key != "llm.apiKey" or isinstance(row.value, str):
+        return row.value  # 旧实例的字符串在启动迁移前仍可读取
+    try:
+        return _secret_cipher().decrypt(row.value["fernet_v1"]).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError, KeyError) as exc:
+        raise AppError(503, "SETTINGS_KEY_ERROR", "模型密钥无法解密，请检查部署密钥或重新设置模型密钥") from exc
+
+
 def report_model_settings(db: Session) -> Settings:
     """Read the committed model settings used by the separate report worker."""
     fields = {"llm.baseUrl": "llm_base_url", "llm.model": "llm_model", "llm.apiKey": "llm_api_key"}
     rows = db.scalars(select(SystemSetting).where(SystemSetting.key.in_(fields)))
-    values = {fields[row.key]: row.value for row in rows if isinstance(row.value, str) and row.value.strip()}
+    values = {}
+    for row in rows:
+        value = _value(row)
+        if isinstance(value, str) and value.strip():
+            values[fields[row.key]] = value
     return Settings().model_copy(update=values)
-
-
-def _default_value(field: str) -> Any:
-    """读取未被运行时覆盖的环境变量 / 代码默认值。
-
-    不能直接复用 get_settings()：管理员保存配置后 set_runtime_overrides()
-    会把覆盖值写进那个实例，导致 get_all() 返回的 defaultValue 跟着变成当前值，
-    前端「恢复默认」就失去了参照。这里构造一个干净的 Settings 实例。
-    """
-    return getattr(Settings(), field)
 
 
 def _overrides(db: Session) -> dict[str, Any]:
     rows = db.scalars(select(SystemSetting)).all()
-    return {row.key: row.value for row in rows if row.key in BY_KEY}
+    return {row.key: _value(row) for row in rows if row.key in BY_KEY}
 
 
 def _mask(value: Any) -> str:
@@ -65,9 +85,10 @@ def _mask(value: Any) -> str:
 def get_all(db: Session) -> list[dict[str, Any]]:
     """返回全部可配置项（含当前生效值、来源、是否覆盖）。"""
     overrides = _overrides(db)
+    defaults = Settings()
     result: list[dict[str, Any]] = []
     for spec in SPECS:
-        default = _default_value(spec.field)
+        default = getattr(defaults, spec.field)
         if spec.key in overrides:
             effective = overrides[spec.key]
             source = "database"
@@ -117,23 +138,38 @@ def update_values(
         validate_constraints(spec, value)
         normalized[key] = value
 
+    defaults = Settings()
+    changed = []
     for key, value in normalized.items():
         spec = BY_KEY[key]
-        # 空串等价于"回退默认"，直接删掉覆盖记录
+        row = db.scalar(select(SystemSetting).where(SystemSetting.key == key).with_for_update())
         if spec.secret and value == "":
-            db.query(SystemSetting).filter(SystemSetting.key == key).delete()
+            if row is not None:
+                db.delete(row)
+                changed.append(key)
             continue
-        row = db.scalar(select(SystemSetting).where(SystemSetting.key == key))
+        if row is None and not spec.secret and value == getattr(defaults, spec.field):
+            continue
+        if row is not None:
+            try:
+                if _value(row) == value and not (spec.secret and isinstance(row.value, str)):
+                    continue
+            except AppError:
+                # 允许管理员在部署密钥更换后显式覆盖无法解密的旧值。
+                if not spec.secret:
+                    raise
+        stored = _seal(value) if spec.secret else value
         if row is None:
-            row = SystemSetting(key=key, value=value, updated_by=actor_id)
-            db.add(row)
+            db.add(SystemSetting(key=key, value=stored, updated_by=actor_id))
         else:
-            row.value = value
+            row.value = stored
             row.updated_by = actor_id
+        changed.append(key)
 
-    db.flush()
-    apply_overrides(db)
-    return get_all(db), sorted(normalized)
+    if changed:
+        db.flush()
+        apply_overrides(db)
+    return get_all(db), sorted(changed)
 
 
 def reset_all(db: Session, actor_id: Any) -> list[dict[str, Any]]:
@@ -160,6 +196,13 @@ def load_on_startup() -> None:
 
     db = SessionLocal()
     try:
+        row = db.scalar(select(SystemSetting).where(SystemSetting.key == "llm.apiKey").with_for_update())
+        if row is not None and isinstance(row.value, str) and row.value:
+            if len(Settings().secret_key.strip()) >= 32:
+                row.value = _seal(row.value)
+                db.commit()
+            else:
+                logger.warning("旧模型密钥仍待加密，请配置至少 32 位随机 ZHITEST_SECRET_KEY 并重启 API")
         apply_overrides(db)
     except Exception:
         db.rollback()

@@ -35,6 +35,7 @@ export function dashboardSummary() {
 
 export interface EndpointItem {
   id: string;
+  disabled: boolean;
   method: string;
   path: string;
   summary: string;

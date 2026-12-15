@@ -27,8 +27,8 @@ function Test-Listening($port) {
     [bool](Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
 }
 
-# Backfill report export dependencies in virtual environments created before export was added.
-& $python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(name) is None for name in ('reportlab', 'PIL')))"
+# Backfill dependencies required by report exports and encrypted model settings.
+& $python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(name) is None for name in ('reportlab', 'PIL', 'cryptography')))"
 if ($LASTEXITCODE -ne 0) {
     & $python -m pip install -e $backend
     if ($LASTEXITCODE -ne 0) { throw 'Backend dependency installation failed.' }

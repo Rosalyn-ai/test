@@ -40,6 +40,12 @@ def parse_openapi_document(raw: str, *, include_empty_errors: bool = False) -> d
         if not isinstance(item, dict):
             errors.append({"loc": f"paths.{path}", "msg": "路径定义不是对象"})
             continue
+        for unsupported in ("head", "options", "trace"):
+            if unsupported in item:
+                errors.append({
+                    "loc": f"paths.{path}.{unsupported}",
+                    "msg": f"暂不支持 {unsupported.upper()} 方法，请移除该操作后再导入",
+                })
         for method in _METHODS:
             operation = item.get(method)
             if operation is None:
@@ -180,8 +186,13 @@ def _operation(
     body = None
     request_body = operation.get("requestBody")
     if isinstance(request_body, dict):
+        if "$ref" in request_body:
+            request_body = _resolve(document, str(request_body["$ref"]), f"{method} {path} requestBody")
         content = request_body.get("content") or {}
         json_body = content.get("application/json") if isinstance(content, dict) else None
+        if content and not isinstance(json_body, dict):
+            media = ", ".join(map(str, content)) if isinstance(content, dict) else "未知"
+            raise ValueError(f"请求体类型 {media} 暂不支持，仅支持 application/json")
         if isinstance(json_body, dict):
             body = _schema(document, json_body.get("schema") or {}, f"{method} {path} requestBody")
     responses: dict[str, Any] = {}
@@ -231,16 +242,24 @@ def _path_example(parameter: dict[str, Any], schema: dict[str, Any]) -> tuple[An
     return typed_example(str(schema.get("type") or "string")), True
 
 
-def _schema(document: dict[str, Any], schema: Any, loc: str) -> dict[str, Any]:
+def _schema(
+    document: dict[str, Any], schema: Any, loc: str, ancestors: frozenset[int] = frozenset()
+) -> dict[str, Any]:
     if not isinstance(schema, dict):
         raise ValueError(f"{loc} 的 schema 不是对象")
     if "$ref" in schema:
         schema = _resolve(document, str(schema["$ref"]), loc)
+    # 只检查当前展开路径，同级字段可以合法复用同一个 schema。
+    if id(schema) in ancestors:
+        raise ValueError(f"{loc} 存在循环引用")
+    if len(ancestors) >= 64:
+        raise ValueError(f"{loc} 的 schema 嵌套超过 64 层")
+    ancestors = ancestors | {id(schema)}
     properties = {}
     raw_properties = schema.get("properties") or {}
     if isinstance(raw_properties, dict):
         for name, value in raw_properties.items():
-            properties[name] = _schema(document, value, f"{loc}.{name}")
+            properties[name] = _schema(document, value, f"{loc}.{name}", ancestors)
     result: dict[str, Any] = {"type": schema.get("type") or ("object" if properties else "string")}
     if properties:
         result["properties"] = properties
@@ -253,15 +272,21 @@ def _schema(document: dict[str, Any], schema: Any, loc: str) -> dict[str, Any]:
 
 
 def _resolve(document: dict[str, Any], ref: str, loc: str) -> dict[str, Any]:
-    if not ref.startswith("#/"):
-        raise ValueError(f"{loc} 使用了无法解析的引用 {ref}")
-    current: Any = document
-    for part in ref[2:].split("/"):
-        if not isinstance(current, dict) or part not in current:
-            raise ValueError(f"{loc} 引用不存在: {ref}")
-        current = current[part]
-    if not isinstance(current, dict):
-        raise ValueError(f"{loc} 引用 {ref} 不是对象")
-    if "$ref" in current:
-        return _resolve(document, str(current["$ref"]), loc)
-    return current
+    seen: set[str] = set()
+    while True:
+        if not ref.startswith("#/"):
+            raise ValueError(f"{loc} 使用了无法解析的引用 {ref}")
+        if ref in seen:
+            raise ValueError(f"{loc} 存在循环引用: {ref}")
+        seen.add(ref)
+        current: Any = document
+        for token in ref[2:].split("/"):
+            part = token.replace("~1", "/").replace("~0", "~")
+            if not isinstance(current, dict) or part not in current:
+                raise ValueError(f"{loc} 引用不存在: {ref}")
+            current = current[part]
+        if not isinstance(current, dict):
+            raise ValueError(f"{loc} 引用 {ref} 不是对象")
+        if "$ref" not in current:
+            return current
+        ref = str(current["$ref"])
