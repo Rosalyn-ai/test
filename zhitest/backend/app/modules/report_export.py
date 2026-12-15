@@ -210,8 +210,8 @@ def render_png(payload: dict[str, Any]) -> bytes:
     return buffer.getvalue()
 
 
-def render_shared_html(payload: dict[str, Any]) -> str:
-    """生成只读分享页 HTML（自包含样式，不依赖前端静态资源）。"""
+def render_html(payload: dict[str, Any], *, shared: bool = False) -> str:
+    """生成自包含 HTML 报告，分享页额外显示链接说明。"""
     data = payload.get("data") or {}
     rows = "".join(
         f"<tr><th>{html.escape(k)}</th><td>{html.escape(v)}</td></tr>" for k, v in _summary_rows(payload)
@@ -224,33 +224,42 @@ def render_shared_html(payload: dict[str, Any]) -> str:
             f"{'通过' if a.get('passed') else '失败'} {_safe(a.get('message'))}"
             for a in (item.get("assertionResults") or [])
         )
+        details = assertions
+        if not shared and item.get("errorMessage"):
+            details = " · ".join(part for part in (str(item["errorMessage"]), assertions) if part)
         items.append(
             "<li>"
             + html.escape(
-                f"{_safe(request.get('method'))} {_safe(request.get('url'))} "
+                f"{_safe(request.get('method') or item.get('method'))} {_safe(request.get('url') or item.get('path'))} "
                 f"· 状态 {_safe(item.get('status'))} · HTTP {_safe(item.get('responseStatus'))}"
             )
-            + (f"<br><span class='muted'>{html.escape(assertions)}</span>" if assertions else "")
+            + (f"<br><span class='muted'>{html.escape(details)}</span>" if details else "")
             + "</li>"
         )
+    badge = "<span class='badge'>只读分享链接</span>" if shared else ""
+    footer = (
+        "<footer>该链接为只读分享，由报告生成方提供，无需登录即可查看；链接到期后自动失效。</footer>"
+        if shared else ""
+    )
     return (
         "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>智测 ZhiTest · 只读报告</title><style>"
+        "<title>智测 ZhiTest · 数据报告</title><style>"
         "body{font-family:system-ui,'Microsoft YaHei',sans-serif;margin:0;background:#F5F7FB;color:#1F2733;}"
         ".wrap{max-width:900px;margin:32px auto;padding:24px;background:#fff;border-radius:12px;"
         "box-shadow:0 2px 12px rgba(31,58,95,.08);}h1{font-size:22px;color:#1F3A5F;margin-top:0;}"
         ".badge{display:inline-block;background:#EAF2FF;color:#1F3A5F;border-radius:999px;padding:4px 12px;font-size:12px;}"
         "table{border-collapse:collapse;width:100%;margin:16px 0;}th,td{border:1px solid #DDE4EE;padding:8px 12px;text-align:left;font-size:14px;}"
         "th{background:#F2F5FA;width:160px;}ol{padding-left:22px;font-size:14px;line-height:1.6;}.muted{color:#6B7789;font-size:13px;}"
-        "footer{margin-top:24px;color:#8A94A4;font-size:12px;}"
+        "footer{margin-top:24px;color:#8A94A4;font-size:12px;}.analysis{white-space:pre-wrap;}"
         "</style></head><body><div class='wrap'>"
         "<h1>智测 ZhiTest · 数据报告</h1>"
-        "<span class='badge'>只读分享链接</span>"
+        f"{badge}"
         f"<p>运行 ID：{html.escape(_safe(payload.get('runId')))}</p>"
-        f"<p>AI 研判：{html.escape(_safe(payload.get('aiStatus')))} — {html.escape(_safe(payload.get('aiMessage')))}</p>"
+        f"<p class='analysis'>AI 研判：{html.escape(_safe(data.get('aiModel') or payload.get('aiStatus')))} — "
+        f"{html.escape(_safe(payload.get('aiMessage')))}</p>"
         f"<table>{rows}</table><h2>逐条执行结果</h2>"
         f"<ol>{''.join(items) if items else '<li>无执行结果</li>'}</ol>"
-        "<footer>该链接为只读分享，由报告生成方提供，无需登录即可查看；链接到期后自动失效。</footer>"
+        f"{footer}"
         "</div></body></html>"
     )

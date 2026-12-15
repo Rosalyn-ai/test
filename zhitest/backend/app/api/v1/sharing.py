@@ -14,7 +14,7 @@ from app.core.errors import AppError
 from app.core.responses import success
 from app.models.testing import DataReport
 from app.models.user import User
-from app.modules.report_export import render_shared_html
+from app.modules.report_export import render_html
 from app.modules.sharing import create_share_token, verify_share_token
 from app.modules.testing.service import report_for_run, report_payload
 
@@ -56,4 +56,4 @@ def read_shared_report(token: str, db: Session = Depends(get_db)) -> Response:
     report = db.scalar(select(DataReport).where(DataReport.run_id == uuid.UUID(run_id)))
     if report is None:
         raise AppError(404, "NOT_FOUND", "报告不存在或已删除")
-    return HTMLResponse(render_shared_html(report_payload(report)))
+    return HTMLResponse(render_html(report_payload(report), shared=True))

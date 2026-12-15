@@ -38,7 +38,6 @@ from app.modules.platform.service import (
     notification_payload,
     preview_project_openapi,
     remove_member,
-    report_html,
     restore_project,
     save_schedule,
     suite_versions,
@@ -48,6 +47,7 @@ from app.modules.platform.service import (
 )
 from app.modules.projects.service import get_owned_project, get_writable_project
 from app.modules.projects.snapshots import MAX_ARCHIVE_BYTES, save_snapshot, validate_archive
+from app.modules.report_export import render_html
 from app.modules.testing.service import create_run, report_for_run, report_payload
 
 router = APIRouter()
@@ -473,7 +473,10 @@ def export_report(
     report = report_for_run(db, user, run_id)
     envelope = report_payload(report)
     if format == "html":
-        return HTMLResponse(report_html(report.payload))
+        return HTMLResponse(
+            render_html(envelope),
+            headers={"Content-Disposition": f'attachment; filename="zhitest-report-{str(run_id)[:8]}.html"'},
+        )
     if format in {"pdf", "png"}:
         from app.modules.report_export import render_pdf, render_png
 

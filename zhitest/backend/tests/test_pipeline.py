@@ -348,6 +348,18 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         assert analysis.status_code == 200, analysis.text
         assert analysis.json()["data"]["aiStatus"] == "succeeded"
         assert analysis.json()["data"]["data"]["aiModel"] == "report-test-model"
+        db_session.refresh(report)
+        report.payload = {
+            **report.payload,
+            "coverage": {"lineCoverage": 0.7, "coveredLines": 11, "totalLines": 1573},
+        }
+        db_session.commit()
+        exported_html = client.get(f"/api/v1/runs/{run_id}/report/export", params={"format": "html"})
+        assert exported_html.status_code == 200
+        assert exported_html.headers["content-disposition"].endswith('.html"')
+        assert "0.7% (11/1573)" in exported_html.text
+        assert "执行结论" in exported_html.text and "report-test-model" in exported_html.text
+        assert "只读分享链接" not in exported_html.text
         for export_format, media_type, signature in (
             ("pdf", "application/pdf", b"%PDF-"),
             ("png", "image/png", b"\x89PNG\r\n\x1a\n"),

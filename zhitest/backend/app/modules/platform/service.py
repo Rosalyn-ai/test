@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -860,19 +859,6 @@ def recover_stale_runs(db: Session) -> int:
             _write_report(db, run)
         recovered += 1
     return recovered
-
-
-def report_html(payload: dict[str, Any]) -> str:
-    rows = []
-    for item in payload.get("results") or []:
-        request = item.get("request") or {}
-        rows.append(
-            "<li>"
-            + html.escape(f"{request.get('method', '')} {request.get('url', '')} {item.get('status')} {item.get('errorMessage') or ''}")
-            + "</li>"
-        )
-    rate = html.escape(str(payload.get("passRateText") or ""))
-    return f"<html><body><h1>数据报告</h1><p>通过率 {rate}</p><ul>{''.join(rows)}</ul></body></html>"
 
 
 def _reject_archived(project: Project) -> None:
