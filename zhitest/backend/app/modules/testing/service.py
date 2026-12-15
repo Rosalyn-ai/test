@@ -347,6 +347,46 @@ def evaluate_pytest_baseline(
     return decision
 
 
+def generate_pytest_draft_for_version(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+) -> TestCaseVersion:
+    """US-07.1 补位：为接口用例生成 pytest 草稿并落库，随后走同一条审核门禁。
+
+    仅草稿/已驳回版本可生成；已确认用例需先编辑产生新版本再生成。
+    生成的草稿与模板变量写入 ``pytest_code`` / ``declared_variables``，
+    之后 submit / approve 即使不传参也会被门禁复检（见 ``_resolve_pytest_draft``）。
+    """
+    from app.modules.testing.pytest_generator import generate_pytest_draft
+
+    version = get_version_for_user(db, user, version_id)
+    _require_latest(db, version)
+    if version.method == "PYTEST":
+        raise AppError(409, "CONFLICT", "该用例已是 pytest 用例，无需生成草稿")
+    if version.review_status not in {"draft", "rejected"}:
+        raise AppError(409, "CONFLICT", "只有草稿或已驳回的用例可以生成 pytest 草稿")
+    code, declared = generate_pytest_draft(version)
+    version.pytest_code = code
+    version.declared_variables = declared
+    db.flush()
+    write_audit(
+        db,
+        action="pytest.draft_generated",
+        actor_id=user.id,
+        resource_type="pytest_draft",
+        detail={
+            "versionId": str(version.id),
+            "method": version.method,
+            "path": version.relative_path,
+            "declaredVariables": declared,
+        },
+        ip=ip,
+    )
+    return version
+
+
 def _enforce_pytest_baseline(
     db: Session,
     user: User,

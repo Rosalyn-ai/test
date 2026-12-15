@@ -18,6 +18,7 @@ from app.modules.testing.service import (
     edit_version,
     endpoint_payload,
     evaluate_pytest_baseline,
+    generate_pytest_draft_for_version,
     generation_payload,
     get_generation_task,
     get_run,
@@ -295,6 +296,19 @@ def edit(
     # 返回结构与字段保持不变：原地更新时返回的是原版本 id，据此给出更准确的提示文案。
     message = "已保存（仅非可执行内容变更，未产生新版本）" if version.id == version_id else "已保存为新版本"
     return success(version_payload(db, version), message)
+
+
+@router.post("/case-versions/{version_id}/pytest-draft")
+def create_pytest_draft(
+    version_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """US-07.1 补位：从接口用例的请求参数与断言生成 pytest 草稿并落库。"""
+    version = generate_pytest_draft_for_version(db, user, version_id, client_ip(request, settings))
+    return success(version_payload(db, version), "已生成 pytest 草稿")
 
 
 @router.post("/projects/{project_id}/runs", status_code=202)
