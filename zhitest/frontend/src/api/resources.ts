@@ -212,6 +212,44 @@ export function editCase(versionId: string, body: { name?: string; description?:
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/edit`, body));
 }
 
+/** US-07.1 补位：由接口用例的请求参数与断言生成 pytest 草稿并落库。 */
+export function generatePytestDraft(versionId: string) {
+  return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/pytest-draft`));
+}
+
+export interface PytestIssue {
+  code: string;
+  message: string;
+  line?: number | null;
+  column?: number | null;
+  severity: string;
+}
+
+export interface PytestReport {
+  valid: boolean;
+  issueCount: number;
+  errorCount: number;
+  issues: PytestIssue[];
+}
+
+export interface BaselineDecision {
+  allowed: boolean;
+  decision: "pass" | "block";
+  reason: string;
+  codes: string[];
+  report: PytestReport;
+}
+
+/** US-07.2：纯静态基线校验（免登录、不执行草稿代码），用于审核页实时提示。 */
+export function validatePytest(code: string, declaredVariables: string[] = [], allowedNames: string[] = []) {
+  return unwrap<PytestReport>(http.post("/pytest/validate", { code, declaredVariables, allowedNames }));
+}
+
+/** US-07.2：审核门禁决策，需登录，会写 pytest.baseline_check 审计留痕。 */
+export function baselineGate(code: string, declaredVariables: string[] = [], allowedNames: string[] = []) {
+  return unwrap<BaselineDecision>(http.post("/pytest/baseline-gate", { code, declaredVariables, allowedNames }));
+}
+
 export function createRun(projectId: string, confirmWrites: boolean) {
   return unwrap<RunItem>(http.post(`/projects/${projectId}/runs`, { confirmWrites }));
 }
