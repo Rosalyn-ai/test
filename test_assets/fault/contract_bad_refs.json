@@ -1,0 +1,65 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "bad refs",
+    "version": "1"
+  },
+  "components": {
+    "schemas": {
+      "Loop": {
+        "type": "object",
+        "properties": {
+          "self": {
+            "$ref": "#/components/schemas/Loop"
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "健康检查",
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    },
+    "/broken/ref": {
+      "get": {
+        "summary": "引用不存在的参数",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Missing"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    },
+    "/broken/loop": {
+      "post": {
+        "summary": "循环引用请求体",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Loop"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    }
+  }
+}

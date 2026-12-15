@@ -72,6 +72,9 @@ def login(db: Session, settings: Settings, username: str, password: str, ip: str
         detail={"username": user.username},
         ip=ip,
     )
+    # get_db 的 commit 发生在响应发送之后；若此处不提交，客户端拿到 Cookie 后
+    # 立刻发出的下一个请求可能读不到刚建的会话，表现为登录后偶发 401。
+    db.commit()
     return user, raw
 
 
@@ -89,6 +92,8 @@ def logout(db: Session, raw_token: str, user: User, ip: str | None) -> None:
         detail={"username": user.username},
         ip=ip,
     )
+    # 同 login：撤销需在响应前落库，避免退出后紧跟的请求仍能用旧会话通过。
+    db.commit()
 
 
 def touch_session(session: UserSession, settings: Settings) -> None:

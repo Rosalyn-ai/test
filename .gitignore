@@ -15,3 +15,11 @@ pgdata/
 *.log
 .coverage
 htmlcov/
+
+# 本地运行产物（Claude Code 安装辅助）
+.runtime/
+.npm-cache/
+.pip-cache/
+
+# 本地归档产物（US-08.4 证据归档默认目录）
+zhitest/backend/var/

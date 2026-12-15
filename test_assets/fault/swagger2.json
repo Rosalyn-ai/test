@@ -1,0 +1,19 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "legacy",
+    "version": "1"
+  },
+  "paths": {
+    "/items": {
+      "get": {
+        "summary": "列表",
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,28 @@
+from threading import Barrier
+from types import SimpleNamespace
+
+from app.execution import runner
 from app.execution.assertions import evaluate_assertions
 from app.modules.ai.mock_provider import MockGenerationProvider
+
+
+def test_independent_reads_dispatch_five_at_a_time(monkeypatch) -> None:
+    barrier = Barrier(5, timeout=5)
+
+    def execute(_url, version, _sender):
+        barrier.wait()
+        return {"status": "passed", "ordinal": version.ordinal}
+
+    monkeypatch.setattr(runner, "_render_version", lambda version, _variables: version)
+    monkeypatch.setattr(runner, "_execute_with_retry", execute)
+    versions = [
+        SimpleNamespace(method="GET", dependencies=[], extract=[], ordinal=index)
+        for index in range(1, 7)
+    ]
+    outcomes = runner._execute_read_batch("http://localhost", versions, 1, {}, lambda _: None)
+    assert [outcome["ordinal"] for outcome in outcomes.values()] == [1, 2, 3, 4, 5]
+    versions[1].method = "POST"
+    assert runner._execute_read_batch("http://localhost", versions, 1, {}, lambda _: None) == {}
 
 
 def test_missing_field_is_not_null() -> None:

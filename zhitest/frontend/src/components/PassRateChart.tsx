@@ -1,6 +1,11 @@
 import { Empty } from "antd";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { LineChart } from "echarts/charts";
+import { GridComponent, TooltipComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import { useEffect, useRef } from "react";
+
+echarts.use([LineChart, GridComponent, TooltipComponent, CanvasRenderer]);
 
 export interface PassRatePoint {
   label: string;

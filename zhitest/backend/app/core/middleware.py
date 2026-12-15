@@ -35,7 +35,17 @@ class AuthGateMiddleware:
             return
         path = scope.get("path", "")
         method = scope.get("method", "GET")
-        public = path in {"/api/v1/health", "/api/v1/auth/login"} or not path.startswith("/api/")
+        # /api/v1/pytest/validate 是纯静态校验（ast.parse，不执行草稿代码），
+        # 设计上免登录供生成侧在提交审核前调用；其余 /api/v1 接口仍需会话。
+        public = (
+            path in {
+                "/api/v1/health",
+                "/api/v1/auth/login",
+                "/api/v1/pytest/validate",
+            }
+            or path.startswith("/api/v1/shared/report/")  # US-09.4 只读分享链接免登录
+            or not path.startswith("/api/")
+        )
         if method == "OPTIONS" or public:
             await self.app(scope, receive, send)
             return

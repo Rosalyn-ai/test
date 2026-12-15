@@ -1,0 +1,36 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "unsupported",
+    "version": "1"
+  },
+  "paths": {
+    "/legacy/xml": {
+      "post": {
+        "summary": "仅支持 XML 请求体",
+        "requestBody": {
+          "content": {
+            "application/xml": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      },
+      "head": {
+        "summary": "不受支持的 HEAD 方法",
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    }
+  }
+}

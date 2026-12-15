@@ -1,4 +1,4 @@
-"""OpenAPI 3.x 解析。不支持的 $ref 会记入错误，不静默丢弃。"""
+"""OpenAPI 3.x 与 Swagger 2.0 解析。不支持的 $ref 会记入错误，不静默丢弃。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import yaml
 _METHODS = ("get", "post", "put", "patch", "delete")
 
 
-def parse_openapi_document(raw: str) -> dict[str, Any]:
+def parse_openapi_document(raw: str, *, include_empty_errors: bool = False) -> dict[str, Any]:
     text = raw.strip()
     if not text:
         raise ValueError("文档为空")
@@ -25,7 +25,11 @@ def parse_openapi_document(raw: str) -> dict[str, Any]:
         raise ValueError("OpenAPI 文档必须是对象")
     version = str(document.get("openapi") or "")
     if not version.startswith("3."):
-        raise ValueError("只支持 OpenAPI 3.x，当前缺少 openapi: 3.x 声明")
+        swagger = str(document.get("swagger") or "")
+        if not swagger.startswith("2."):
+            raise ValueError("只支持 OpenAPI 3.x 或 Swagger 2.0，当前缺少 openapi/swagger 版本声明")
+        document = _normalize_swagger2(document)
+        version = swagger
     paths = document.get("paths")
     if not isinstance(paths, dict) or not paths:
         raise ValueError("文档没有 paths")
@@ -36,6 +40,12 @@ def parse_openapi_document(raw: str) -> dict[str, Any]:
         if not isinstance(item, dict):
             errors.append({"loc": f"paths.{path}", "msg": "路径定义不是对象"})
             continue
+        for unsupported in ("head", "options", "trace"):
+            if unsupported in item:
+                errors.append({
+                    "loc": f"paths.{path}.{unsupported}",
+                    "msg": f"暂不支持 {unsupported.upper()} 方法，请移除该操作后再导入",
+                })
         for method in _METHODS:
             operation = item.get(method)
             if operation is None:
@@ -49,9 +59,78 @@ def parse_openapi_document(raw: str) -> dict[str, Any]:
                 errors.append({"loc": f"paths.{path}.{method}", "msg": str(exc)})
     if len(endpoints) > 300:
         raise ValueError("单次最多导入 300 个接口")
-    if not endpoints:
+    if not endpoints and not (include_empty_errors and errors):
         raise ValueError("没有解析出可导入的接口")
     return {"openapi": version, "endpoints": endpoints, "errors": errors, "warnings": warnings}
+
+
+def _normalize_swagger2(document: dict[str, Any]) -> dict[str, Any]:
+    """把 Swagger 2.0 文档整理成解析器认识的形状：basePath 并入路径，
+    in: body 参数转 requestBody，响应 schema 包进 content，并就地解析引用。"""
+
+    base = str(document.get("basePath") or "").rstrip("/")
+    paths = document.get("paths")
+    if not isinstance(paths, dict):
+        document["paths"] = {}
+        return document
+    normalized: dict[str, Any] = {}
+    for path, item in paths.items():
+        text = str(path)
+        if base and not text.startswith(base + "/") and text != base:
+            key = base + text
+        else:
+            key = text
+        if isinstance(item, dict):
+            for operation in item.values():
+                if not isinstance(operation, dict):
+                    continue
+                _convert_v2_parameters(document, operation)
+                _convert_v2_responses(document, operation)
+        normalized[key] = item
+    document["paths"] = normalized
+    return document
+
+
+def _convert_v2_parameters(document: dict[str, Any], operation: dict[str, Any]) -> None:
+    parameters = operation.get("parameters")
+    if not isinstance(parameters, list):
+        return
+    body_schema = None
+    kept: list[Any] = []
+    for raw in parameters:
+        parameter = raw
+        if isinstance(raw, dict) and "$ref" in raw:
+            parameter = _resolve(document, str(raw["$ref"]), "parameter")
+        if not isinstance(parameter, dict):
+            kept.append(raw)
+            continue
+        if parameter.get("in") == "body":
+            if body_schema is None and parameter.get("schema") is not None:
+                body_schema = parameter["schema"]
+            continue
+        # 2.0 的 type/items 直接写在参数上，3.x 收在 schema 里。复制后改写，避免动到共享的全局参数对象。
+        if "schema" not in parameter and parameter.get("type") is not None:
+            parameter = dict(parameter)
+            schema: dict[str, Any] = {"type": parameter.pop("type")}
+            if isinstance(parameter.get("items"), dict):
+                schema["items"] = parameter.pop("items")
+            parameter["schema"] = schema
+        kept.append(parameter)
+    if body_schema is not None:
+        operation["requestBody"] = {"content": {"application/json": {"schema": body_schema}}}
+    operation["parameters"] = kept
+
+
+def _convert_v2_responses(document: dict[str, Any], operation: dict[str, Any]) -> None:
+    responses = operation.get("responses")
+    if not isinstance(responses, dict):
+        return
+    for status, payload in responses.items():
+        if isinstance(payload, dict) and "$ref" in payload:
+            payload = _resolve(document, str(payload["$ref"]), f"response {status}")
+            responses[status] = payload
+        if isinstance(payload, dict) and "content" not in payload and payload.get("schema") is not None:
+            payload["content"] = {"application/json": {"schema": payload["schema"]}}
 
 
 def _operation(
@@ -107,8 +186,13 @@ def _operation(
     body = None
     request_body = operation.get("requestBody")
     if isinstance(request_body, dict):
+        if "$ref" in request_body:
+            request_body = _resolve(document, str(request_body["$ref"]), f"{method} {path} requestBody")
         content = request_body.get("content") or {}
         json_body = content.get("application/json") if isinstance(content, dict) else None
+        if content and not isinstance(json_body, dict):
+            media = ", ".join(map(str, content)) if isinstance(content, dict) else "未知"
+            raise ValueError(f"请求体类型 {media} 暂不支持，仅支持 application/json")
         if isinstance(json_body, dict):
             body = _schema(document, json_body.get("schema") or {}, f"{method} {path} requestBody")
     responses: dict[str, Any] = {}
@@ -158,16 +242,23 @@ def _path_example(parameter: dict[str, Any], schema: dict[str, Any]) -> tuple[An
     return typed_example(str(schema.get("type") or "string")), True
 
 
-def _schema(document: dict[str, Any], schema: Any, loc: str) -> dict[str, Any]:
+def _schema(document: dict[str, Any], schema: Any, loc: str, seen: set[str] | None = None) -> dict[str, Any]:
+    seen = set(seen) if seen else set()
     if not isinstance(schema, dict):
         raise ValueError(f"{loc} 的 schema 不是对象")
     if "$ref" in schema:
-        schema = _resolve(document, str(schema["$ref"]), loc)
+        ref = str(schema["$ref"])
+        if ref in seen:
+            raise ValueError(f"{loc} 存在循环引用: {ref}")
+        seen.add(ref)
+        schema = _resolve(document, ref, loc)
     properties = {}
     raw_properties = schema.get("properties") or {}
     if isinstance(raw_properties, dict):
         for name, value in raw_properties.items():
-            properties[name] = _schema(document, value, f"{loc}.{name}")
+            # 每个属性传入 seen 的副本：兄弟属性引用同一 schema 不是循环，
+            # 只有沿引用链回到已展开的 schema 才判定为循环引用。
+            properties[name] = _schema(document, value, f"{loc}.{name}", set(seen))
     result: dict[str, Any] = {"type": schema.get("type") or ("object" if properties else "string")}
     if properties:
         result["properties"] = properties
@@ -179,7 +270,11 @@ def _schema(document: dict[str, Any], schema: Any, loc: str) -> dict[str, Any]:
     return result
 
 
-def _resolve(document: dict[str, Any], ref: str, loc: str) -> dict[str, Any]:
+def _resolve(document: dict[str, Any], ref: str, loc: str, seen: set[str] | None = None) -> dict[str, Any]:
+    seen = set(seen) if seen else set()
+    if ref in seen:
+        raise ValueError(f"{loc} 存在循环引用: {ref}")
+    seen.add(ref)
     if not ref.startswith("#/"):
         raise ValueError(f"{loc} 使用了无法解析的引用 {ref}")
     current: Any = document
@@ -190,5 +285,5 @@ def _resolve(document: dict[str, Any], ref: str, loc: str) -> dict[str, Any]:
     if not isinstance(current, dict):
         raise ValueError(f"{loc} 引用 {ref} 不是对象")
     if "$ref" in current:
-        return _resolve(document, str(current["$ref"]), loc)
+        return _resolve(document, str(current["$ref"]), loc, seen)
     return current

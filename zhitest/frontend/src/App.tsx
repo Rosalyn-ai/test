@@ -21,7 +21,7 @@ const RunPage = lazy(() => import("./pages/RunPage").then((module) => ({ default
 const ReportPage = lazy(() => import("./pages/ReportPage").then((module) => ({ default: module.ReportPage })));
 const AccountPage = lazy(() => import("./pages/AccountPage").then((module) => ({ default: module.AccountPage })));
 const LogoutPage = lazy(() => import("./pages/LogoutPage").then((module) => ({ default: module.LogoutPage })));
-const PlaceholderPage = lazy(() => import("./pages/PlaceholderPage").then((module) => ({ default: module.PlaceholderPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((module) => ({ default: module.SettingsPage })));
 
 function AuthEvents() {
   const navigate = useNavigate();
@@ -69,15 +69,7 @@ export function App() {
               <Route path="suites" element={<SuitePage />} />
               <Route path="runs" element={<RunPage />} />
               <Route path="reports" element={<ReportPage />} />
-              <Route
-                path="settings"
-                element={
-                  <PlaceholderPage
-                    title="系统配置"
-                    note="模型配置、限额、白名单和系统级修改只应由管理员进行。这些页面尚未实现。管理员初始化已在服务端完成。"
-                  />
-                }
-              />
+              <Route path="settings" element={<SettingsPage />} />
               <Route path="account" element={<AccountPage />} />
               <Route path="logout" element={<LogoutPage />} />
             </Route>

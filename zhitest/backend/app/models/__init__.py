@@ -14,12 +14,14 @@ from app.models.platform import (
 )
 from app.models.project import Project
 from app.models.session import UserSession
+from app.models.system_setting import SystemSetting
 from app.models.testing import (
     ApiEndpoint,
     DataReport,
     GenerationTarget,
     GenerationTask,
     ReviewEvent,
+    RunArtifact,
     RunResult,
     TestCase,
     TestCaseVersion,
@@ -44,10 +46,12 @@ __all__ = [
     "GenerationTask",
     "Project",
     "ReviewEvent",
+    "RunArtifact",
     "RunResult",
     "TestCase",
     "TestCaseVersion",
     "TestRun",
+    "SystemSetting",
     "User",
     "UserSession",
 ]

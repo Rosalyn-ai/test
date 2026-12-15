@@ -9,11 +9,14 @@ from __future__ import annotations
 import logging
 import socket
 import time
+from threading import Thread
 
+from app.core.clock import utcnow
 from app.core.logging import setup_logging
 from app.db.session import SessionLocal
 from app.execution.runner import execute_run
-from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task
+from app.modules.testing.artifacts import ArtifactStore
+from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task, process_next_report_analysis
 
 logger = logging.getLogger("zhitest.worker")
 
@@ -25,20 +28,17 @@ def tick(worker_id: str) -> bool:
 
         recover_stale_runs(db)
         db.commit()
-    finally:
-        db.close()
-    db = SessionLocal()
-    try:
-        task_id = claim_generation_task(db)
-    finally:
-        db.close()
-    if task_id is not None:
-        db = SessionLocal()
+        # US-08.4：每轮顺带清理过期证据。清理失败不影响本轮任务处理。
         try:
-            process_generation_task(db, task_id)
-        finally:
-            db.close()
-        return True
+            from app.modules.artifacts.service import purge_expired_artifacts
+
+            purge_expired_artifacts(db)
+            db.commit()
+        except Exception:
+            logger.warning("清理过期证据失败，本轮跳过", exc_info=True)
+            db.rollback()
+    finally:
+        db.close()
     db = SessionLocal()
     try:
         run_id = claim_run(db, worker_id)
@@ -77,14 +77,52 @@ def _mark_run_failed(run_id: object) -> None:
         db.close()
 
 
+def poll_generation() -> None:
+    while True:
+        try:
+            with SessionLocal() as db:
+                task_id = claim_generation_task(db)
+            if task_id is not None:
+                with SessionLocal() as db:
+                    process_generation_task(db, task_id)
+                continue
+        except Exception:
+            logger.exception("generation worker failed")
+        time.sleep(0.5)
+
+
 def main() -> None:
     setup_logging("INFO")
     worker_id = socket.gethostname()
     logger.info("worker %s started", worker_id)
+    Thread(target=poll_generation, name="generation-worker", daemon=True).start()
+    Thread(target=poll_report_analysis, name="report-analysis-worker", daemon=True).start()
+    next_cleanup = time.monotonic()
     while True:
+        if time.monotonic() >= next_cleanup:
+            try:
+                with SessionLocal.begin() as db:
+                    ArtifactStore().cleanup(db, utcnow())
+            except Exception:
+                logger.exception("evidence cleanup failed")
+                next_cleanup = time.monotonic() + 60
+            else:
+                next_cleanup = time.monotonic() + 3600
         worked = tick(worker_id)
         if not worked:
             time.sleep(0.5)
+
+
+def poll_report_analysis() -> None:
+    while True:
+        try:
+            with SessionLocal.begin() as db:
+                worked = process_next_report_analysis(db)
+            if worked:
+                continue
+        except Exception:
+            logger.exception("report analysis worker failed")
+        time.sleep(0.5)
 
 
 if __name__ == "__main__":

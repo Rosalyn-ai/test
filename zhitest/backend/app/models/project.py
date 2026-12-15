@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, func
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -24,3 +25,6 @@ class Project(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active", server_default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    site_scan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # US-06.2：最近一次静态分析生成的可测目标树（纯解析，不执行用户代码）。
+    target_tree: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

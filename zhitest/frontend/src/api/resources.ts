@@ -35,6 +35,7 @@ export function dashboardSummary() {
 
 export interface EndpointItem {
   id: string;
+  disabled: boolean;
   method: string;
   path: string;
   summary: string;
@@ -46,6 +47,7 @@ export interface GenerationTask {
   status: string;
   provider: string;
   model?: string | null;
+  hasDetectionGuidance?: boolean;
   targetCount: number;
   succeededCount: number;
   failedCount: number;
@@ -61,6 +63,8 @@ export interface Assertion {
 }
 
 export interface CaseVersion {
+  dependencies?: string[];
+  pytestCode?: string | null;
   id: string;
   caseId: string;
   projectId: string | null;
@@ -102,7 +106,8 @@ export interface RunItem {
     errorClass: string | null;
     errorMessage: string | null;
     request: { method?: string; url?: string; body?: unknown };
-    responseBody: string | null;
+    // 列表接口不再返回响应体（体积优化），仅 GET /runs/{run_id} 明细返回。
+    responseBody?: string | null;
     assertionResults: { type: string; passed: boolean; message: string; errorClass: string | null; expected: unknown; actual: unknown }[];
   }[];
 }
@@ -112,9 +117,11 @@ export interface ReportItem {
   runId: string;
   aiStatus: string;
   aiMessage: string;
+  evidenceExpiresAt?: string | null;
   createdAt: string;
   data: {
     status: string;
+    aiModel?: string | null;
     totalCount: number;
     executedCount: number;
     passedCount: number;
@@ -123,9 +130,51 @@ export interface ReportItem {
     skippedCount: number;
     passRate: number | null;
     passRateText: string;
-    snapshot: { baseUrl?: string; specVersions?: number[] };
+    coverage?: {
+      status: string;
+      message?: string;
+      lineCoverage?: number | null;
+      coveredLines?: number;
+      totalLines?: number;
+      files?: { path: string; lineCoverage: number | null; coveredLines: number; totalLines: number }[];
+    } | null;
+    snapshot: {
+      baseUrl?: string;
+      specVersions?: number[];
+      siteScan?: SiteScanSummary;
+      detectionGuidance?: { generationTaskId: string; guidance: string; caseVersionIds: string[] }[];
+    };
     results: RunItem["results"];
   };
+}
+
+export interface SourceTargetTree {
+  snapshotId?: string;
+  warning?: string | null;
+  targets: { id: string; path: string; qualifiedName: string; language: string; kind: string; line: number }[];
+  parseErrors: { path: string; reason?: string; message?: string }[];
+}
+
+export function uploadSourceSnapshot(projectId: string, file: File) {
+  return unwrap<{ snapshotId: string; fileCount: number; unpackedBytes: number }>(
+    http.post(`/projects/${projectId}/source-snapshots`, file, { headers: { "Content-Type": "application/zip" } }),
+  );
+}
+
+export function analyzeSourceSnapshot(projectId: string, snapshotId: string) {
+  return unwrap<SourceTargetTree>(http.post(`/projects/${projectId}/target-tree`, { snapshotId }));
+}
+
+export function getSourceTargetTree(projectId: string) {
+  return unwrap<SourceTargetTree>(http.get(`/projects/${projectId}/target-tree`));
+}
+
+export function generateSourceCase(projectId: string, targetId: string, args: unknown[], expected: unknown) {
+  return unwrap<CaseVersion>(http.post(`/projects/${projectId}/source-cases`, { targetId, args, expected }));
+}
+
+export function runSourceCase(versionId: string) {
+  return unwrap<{ id: string }>(http.post(`/source-cases/${versionId}/runs`));
 }
 
 export function loadDemoContract(projectId: string) {
@@ -136,8 +185,8 @@ export function listEndpoints(projectId: string) {
   return unwrap<{ items: EndpointItem[] }>(http.get(`/projects/${projectId}/endpoints`));
 }
 
-export function createGeneration(projectId: string) {
-  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`));
+export function createGeneration(projectId: string, detectionGuidance?: string) {
+  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`, { detectionGuidance }));
 }
 
 export function getGeneration(taskId: string) {
@@ -160,8 +209,46 @@ export function rejectCase(versionId: string, reason: string) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/reject`, { reason }));
 }
 
-export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[] }) {
+export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[]; dependencies?: string[]; pytestCode?: string }) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/edit`, body));
+}
+
+/** US-07.1 补位：由接口用例的请求参数与断言生成 pytest 草稿并落库。 */
+export function generatePytestDraft(versionId: string) {
+  return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/pytest-draft`));
+}
+
+export interface PytestIssue {
+  code: string;
+  message: string;
+  line?: number | null;
+  column?: number | null;
+  severity: string;
+}
+
+export interface PytestReport {
+  valid: boolean;
+  issueCount: number;
+  errorCount: number;
+  issues: PytestIssue[];
+}
+
+export interface BaselineDecision {
+  allowed: boolean;
+  decision: "pass" | "block";
+  reason: string;
+  codes: string[];
+  report: PytestReport;
+}
+
+/** US-07.2：纯静态基线校验（免登录、不执行草稿代码），用于审核页实时提示。 */
+export function validatePytest(code: string, declaredVariables: string[] = [], allowedNames: string[] = []) {
+  return unwrap<PytestReport>(http.post("/pytest/validate", { code, declaredVariables, allowedNames }));
+}
+
+/** US-07.2：审核门禁决策，需登录，会写 pytest.baseline_check 审计留痕。 */
+export function baselineGate(code: string, declaredVariables: string[] = [], allowedNames: string[] = []) {
+  return unwrap<BaselineDecision>(http.post("/pytest/baseline-gate", { code, declaredVariables, allowedNames }));
 }
 
 export function createRun(projectId: string, confirmWrites: boolean) {
@@ -184,16 +271,32 @@ export function getReport(runId: string) {
   return unwrap<ReportItem>(http.get(`/runs/${runId}/report`));
 }
 
+export function regenerateReportAnalysis(runId: string) {
+  return unwrap<ReportItem>(http.post(`/runs/${runId}/report/analysis`, {}, { timeout: 45000 }));
+}
+
 export function listReports(projectId: string) {
-  return unwrap<{ items: ReportItem[] }>(http.get(`/projects/${projectId}/reports`));
+  // 列表只返回索引字段，完整报告用 getReport(runId) 获取。
+  return unwrap<{ items: Pick<ReportItem, "id" | "runId" | "aiStatus" | "createdAt">[] }>(
+    http.get(`/projects/${projectId}/reports`),
+  );
+}
+
+type OpenApiPreview = {
+  endpoints: { method: string; path: string; summary: string }[];
+  diff?: Record<"added" | "changed" | "missing", { method: string; path: string }[]> | null;
+  errors: { loc: string; msg: string }[];
+  warnings?: { loc: string; msg: string }[];
+};
+
+export function previewOpenApiUrl(projectId: string, url: string) {
+  return unwrap<OpenApiPreview & { document: string }>(
+    http.post(`/projects/${projectId}/openapi/preview-url`, { url }),
+  );
 }
 
 export function previewOpenApi(projectId: string, document: string) {
-  return unwrap<{
-    endpoints: { method: string; path: string; summary: string }[];
-    errors: { loc: string; msg: string }[];
-    warnings?: { loc: string; msg: string }[];
-  }>(
+  return unwrap<OpenApiPreview>(
     http.post(`/projects/${projectId}/openapi/preview`, { document }),
   );
 }
@@ -204,6 +307,101 @@ export function confirmOpenApi(projectId: string, document: string) {
 
 export function checkTarget(projectId: string) {
   return unwrap<{ baseUrl: string; allowed: boolean }>(http.post(`/projects/${projectId}/target-check`));
+}
+
+export interface GithubCandidate {
+  path: string;
+  parseOk: boolean;
+  endpointCount: number;
+  error: string;
+  openapi?: string;
+}
+
+export interface DetectionAnalysis {
+  status: "succeeded" | "failed" | "not_configured";
+  message: string;
+  model?: string;
+}
+
+export interface GithubDetection {
+  url: string;
+  repo: { fullName: string; description: string; language: string; defaultBranch: string; htmlUrl: string };
+  ref: string;
+  fileCount: number;
+  frameworks: string[];
+  specCandidates: GithubCandidate[];
+  analysis?: DetectionAnalysis;
+}
+
+export function detectGithubProject(projectId: string, url: string) {
+  return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }, { timeout: 120000 }));
+}
+
+export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, detectionGuidance?: string) {
+  return unwrap<{ saved: number; disabled: number; generationTaskId?: string }>(
+    http.post(`/projects/${projectId}/github/import`, { url, specPath, autoGenerate, detectionGuidance }),
+  );
+}
+
+export interface SiteSecurityHeader {
+  name: string;
+  present: boolean;
+}
+
+export interface SiteProbeResult {
+  path: string;
+  status: number | null;
+}
+
+export interface SiteRedirect {
+  from: string;
+  to: string;
+  status: number;
+}
+
+export interface SiteCandidate {
+  path: string;
+  status: number | null;
+  parseOk: boolean;
+  endpointCount: number;
+  error: string;
+  openapi?: string;
+}
+
+export interface SiteDetection {
+  url: string;
+  finalUrl: string;
+  status: number;
+  title: string;
+  redirects: SiteRedirect[];
+  technologies: string[];
+  securityHeaders: SiteSecurityHeader[];
+  probeResults: SiteProbeResult[];
+  specCandidates: SiteCandidate[];
+  analysis?: DetectionAnalysis;
+}
+
+export interface SiteScanSummary {
+  url: string;
+  finalUrl: string;
+  status: number;
+  title: string;
+  technologies: string[];
+  securityHeaders: SiteSecurityHeader[];
+  probeResults: SiteProbeResult[];
+  scannedAt: string;
+}
+
+export function detectSite(projectId: string, url: string) {
+  return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 120000 }));
+}
+
+export function importSiteSpec(
+  projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean, detectionGuidance?: string,
+) {
+  return unwrap<{ saved: number; disabled: number; generationTaskId?: string; scan: SiteScanSummary; baseUrlUpdated: boolean }>(
+    http.post(`/projects/${projectId}/site/import`, { url, specPath, autoGenerate, updateBaseUrl, detectionGuidance }, { timeout: 60000 }),
+  );
 }
 
 export function createDependencyDemo(projectId: string) {
@@ -316,7 +514,7 @@ export function removeMember(projectId: string, memberId: string) {
   return unwrap<{ deleted: boolean }>(http.delete(`/projects/${projectId}/members/${memberId}`));
 }
 
-export function batchReview(projectId: string, action: "approve" | "reject", versionIds: string[], reason?: string) {
+export function batchReview(projectId: string, action: "submit_and_approve" | "approve" | "reject", versionIds: string[], reason?: string) {
   return unwrap<{ count: number }>(http.post(`/projects/${projectId}/reviews/batch`, { action, versionIds, reason }));
 }
 
@@ -364,7 +562,7 @@ export function createSuite(projectId: string, body: { name: string; caseIds: st
   return unwrap<{ id: string; name: string; isRegression: boolean }>(http.post(`/projects/${projectId}/suites`, body));
 }
 
-export async function downloadReport(runId: string, format: "html" | "json") {
+export async function downloadReport(runId: string, format: "html" | "json" | "pdf" | "png") {
   const response = await fetch(`/api/v1/runs/${runId}/report/export?format=${format}`, { credentials: "include" });
   if (!response.ok) {
     let message = "导出失败";
@@ -380,7 +578,61 @@ export async function downloadReport(runId: string, format: "html" | "json") {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `zhitest-report-${runId.slice(0, 8)}.${format === "html" ? "html" : "json"}`;
+  link.download = `zhitest-report-${runId.slice(0, 8)}.${format}`;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+/** US-09.4 生成报告只读分享链接。 */
+export function createReportShare(runId: string, ttlSeconds = 7 * 24 * 3600) {
+  return unwrap<{ token: string; url: string; expiresAt: number; runId: string }>(
+    http.post(`/runs/${runId}/report/share`, { ttlSeconds }),
+  );
+}
+
+/** 系统配置：单个配置项。value 为生效值（密钥已脱敏）。 */
+export interface SystemSettingItem {
+  key: string;
+  label: string;
+  group: string;
+  description: string;
+  type: "str" | "int" | "bool";
+  secret: boolean;
+  requiresRestart: boolean;
+  value: string | number | boolean;
+  defaultValue: string | number | boolean;
+  source: "environment" | "database";
+  customized: boolean;
+}
+
+export interface SystemSettingsData {
+  items: SystemSettingItem[];
+  overview: {
+    role: string;
+    environment: string;
+    appName: string;
+    userCount: number;
+    projectCount: number;
+  };
+}
+
+/** 密钥项保持不变时回传该占位符，后端不会覆盖原值。 */
+export const KEEP_SECRET = "__KEEP__";
+
+export function getSystemSettings() {
+  return unwrap<SystemSettingsData>(http.get("/settings"));
+}
+
+export function saveSystemSettings(changes: Record<string, string | number | boolean>) {
+  return unwrap<SystemSettingsData>(http.put("/settings", { changes }));
+}
+
+export function resetSystemSettings() {
+  return unwrap<SystemSettingsData>(http.post("/settings/reset"));
+}
+
+export function getSettingsAudit() {
+  return unwrap<{ items: Array<{ action: string; keys: string[]; createdAt: string | null }> }>(
+    http.get("/settings/audit"),
+  );
 }

@@ -52,15 +52,16 @@ def _resolve(host: str, port: int) -> list[str]:
     return addresses
 
 
-def assert_target_allowed(url: str) -> None:
+def assert_target_allowed(url: str, *, resolve_allowlisted: bool = False) -> list[str]:
     parts = urlsplit(url)
     if parts.scheme not in {"http", "https"} or not parts.hostname:
         raise AppError(403, "SSRF_BLOCKED", "只允许 http 或 https 目标")
     host = parts.hostname.lower()
     if host in _METADATA_HOSTS:
         raise AppError(403, "SSRF_BLOCKED", "拒绝访问元数据地址")
-    if host in _allowlist():
-        return
+    allowed = host in _allowlist()
+    if allowed and not resolve_allowlisted:
+        return []
     port = parts.port or (443 if parts.scheme == "https" else 80)
     literal = None
     try:
@@ -69,8 +70,9 @@ def assert_target_allowed(url: str) -> None:
         literal = None
     addresses = [literal] if literal else _resolve(host, port)
     for address in addresses:
-        if _blocked_ip(address) or address == "169.254.169.254":
+        if address == "169.254.169.254" or (not allowed and _blocked_ip(address)):
             raise AppError(403, "SSRF_BLOCKED", "目标解析到私网、回环、链路本地或元数据地址，已拒绝")
+    return addresses
 
 
 def assert_base_url_allowed(base_url: str) -> None:

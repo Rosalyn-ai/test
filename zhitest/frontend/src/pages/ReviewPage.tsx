@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Drawer, Form, Input, Modal, Space, Table, Tabs, Tag, Typography } from "antd";
+import { Alert, Button, Drawer, Form, Input, Modal, Select, Space, Table, Tabs, Tag, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { errorText } from "../api/client";
-import { approveCase, batchReview, editCase, listCases, rejectCase, submitCase } from "../api/resources";
-import type { CaseVersion } from "../api/resources";
+import { ApiClientError, errorText } from "../api/client";
+import { approveCase, baselineGate, batchReview, editCase, generatePytestDraft, listCases, rejectCase, runSourceCase, submitCase, validatePytest } from "../api/resources";
+import type { CaseVersion, PytestIssue } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { REVIEW_LABEL } from "../utils/format";
 
@@ -15,6 +15,45 @@ const TABS = [
   { key: "rejected", label: "已驳回" },
 ];
 
+interface GateFailure {
+  message: string;
+  codes: string[];
+  issues: PytestIssue[];
+}
+
+/** 从 422 门禁拦截响应里取出结构化问题（后端 details: {decision, codes, issues, stage}）。 */
+function gateFailureOf(error: unknown): GateFailure | null {
+  if (!(error instanceof ApiClientError)) return null;
+  const details = error.details as { codes?: unknown; issues?: unknown } | null;
+  if (!details || typeof details !== "object" || !Array.isArray(details.issues)) return null;
+  const issues = details.issues.filter(
+    (item): item is PytestIssue => typeof item === "object" && item !== null && typeof (item as PytestIssue).code === "string",
+  );
+  return {
+    message: error.message,
+    codes: Array.isArray(details.codes) ? details.codes.map(String) : [],
+    issues,
+  };
+}
+
+function IssueList({ issues }: { issues: PytestIssue[] }) {
+  return (
+    <Space direction="vertical" size={4} style={{ width: "100%" }}>
+      {issues.map((issue, index) => (
+        <div key={`${issue.code}-${index}`}>
+          <Tag color={issue.severity === "error" ? "red" : "orange"}>{issue.code}</Tag>
+          {issue.line ? (
+            <Typography.Text type="secondary">
+              第 {issue.line} 行{issue.column ? `第 ${issue.column} 列` : ""}　
+            </Typography.Text>
+          ) : null}
+          <Typography.Text>{issue.message}</Typography.Text>
+        </div>
+      ))}
+    </Space>
+  );
+}
+
 export function ReviewPage() {
   const projectId = useUiStore((state) => state.selectedProjectId);
   const navigate = useNavigate();
@@ -22,21 +61,77 @@ export function ReviewPage() {
   const [tab, setTab] = useState("draft");
   const [current, setCurrent] = useState<CaseVersion | null>(null);
   const [name, setName] = useState("");
+  const [dependencies, setDependencies] = useState<string[]>([]);
+  const [pytestCode, setPytestCode] = useState("");
+  const [liveCode, setLiveCode] = useState("");
+  const [gateFailure, setGateFailure] = useState<GateFailure | null>(null);
+  const [gateDecision, setGateDecision] = useState<{ allowed: boolean; codes: string[]; reason: string } | null>(null);
+  const [gateRunning, setGateRunning] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
+  const [batchApproveOpen, setBatchApproveOpen] = useState(false);
   const [batchRejectOpen, setBatchRejectOpen] = useState(false);
   const [batchReason, setBatchReason] = useState("");
 
   useEffect(() => {
     setSelected([]);
+    setBatchApproveOpen(false);
   }, [tab, projectId]);
+
+  // 输入停顿 400ms 后再发起静态校验，避免每次按键都打接口。
+  useEffect(() => {
+    const timer = window.setTimeout(() => setLiveCode(pytestCode), 400);
+    return () => window.clearTimeout(timer);
+  }, [pytestCode]);
+
+  const isPytest = current?.method === "PYTEST";
+  // 源码用例天生是 pytest 用例；接口用例生成草稿后同样进入 pytest 代码编辑与门禁。
+  const hasPytestDraft = Boolean(isPytest) || Boolean(pytestCode.trim());
 
   const query = useQuery({
     queryKey: ["cases", projectId, tab],
     queryFn: async () => (await listCases(projectId ?? "", tab)).data.items,
     enabled: Boolean(projectId),
+  });
+
+  const validation = useQuery({
+    queryKey: ["pytest-validate", current?.id, liveCode],
+    queryFn: async () => (await validatePytest(liveCode)).data,
+    enabled: Boolean(current && hasPytestDraft),
+    retry: false,
+  });
+
+  const gateIssues: PytestIssue[] = gateFailure
+    ? gateFailure.issues
+    : validation.data && !validation.data.valid
+      ? validation.data.issues
+      : [];
+  const gateChecking = hasPytestDraft && (validation.isFetching || liveCode !== pytestCode);
+  const gateBlocked = hasPytestDraft && (gateFailure !== null || (validation.data !== undefined && !validation.data.valid));
+
+  const runGate = async () => {
+    setGateRunning(true);
+    try {
+      const decision = (await baselineGate(pytestCode)).data;
+      setGateDecision({ allowed: decision.allowed, codes: decision.codes, reason: decision.reason });
+      setGateFailure(
+        decision.allowed
+          ? null
+          : { message: decision.reason || "基线校验未通过", codes: decision.codes, issues: decision.report.issues },
+      );
+      setMessage(null);
+    } catch (error) {
+      setMessage(errorText(error));
+    } finally {
+      setGateRunning(false);
+    }
+  };
+  const dependencyCases = useQuery({
+    queryKey: ["cases", projectId, "dependency-options"],
+    queryFn: async () => (await listCases(projectId ?? "")).data.items,
+    enabled: Boolean(projectId && current),
   });
 
   const refresh = async () => {
@@ -50,23 +145,53 @@ export function ReviewPage() {
       if (action === "submit") return submitCase(current.id);
       if (action === "approve") return approveCase(current.id);
       if (action === "reject") return rejectCase(current.id, reason);
-      return editCase(current.id, { name });
+      if (current.method === "PYTEST") return editCase(current.id, { name, pytestCode });
+      // 接口用例生成过 pytest 草稿时，保存也要把草稿一起带回，否则修改会丢失。
+      const body: { name?: string; dependencies?: string[]; pytestCode?: string } = { name, dependencies };
+      if (pytestCode.trim()) body.pytestCode = pytestCode;
+      return editCase(current.id, body);
     },
     onSuccess: async (envelope) => {
       setMessage(null);
+      setGateFailure(null);
+      setGateDecision(null);
       if (envelope) setCurrent(envelope.data);
       setRejectOpen(false);
       setReason("");
+      await refresh();
+    },
+    onError: (error: unknown) => {
+      setMessage(errorText(error));
+      setGateFailure(gateFailureOf(error));
+      setGateDecision(null);
+    },
+  });
+
+  const draftGen = useMutation({
+    mutationFn: async () => {
+      if (!current) return null;
+      return generatePytestDraft(current.id);
+    },
+    onSuccess: async (envelope) => {
+      if (!envelope) return;
+      setMessage(null);
+      setGateFailure(null);
+      setGateDecision(null);
+      setCurrent(envelope.data);
+      setPytestCode(envelope.data.pytestCode ?? "");
+      setLiveCode(envelope.data.pytestCode ?? "");
       await refresh();
     },
     onError: (error: unknown) => setMessage(errorText(error)),
   });
 
   const batch = useMutation({
-    mutationFn: (action: "approve" | "reject") => batchReview(projectId ?? "", action, selected, batchReason),
+    mutationFn: (action: "submit_and_approve" | "approve" | "reject") =>
+      batchReview(projectId ?? "", action, selected, batchReason),
     onSuccess: async (envelope) => {
       setMessage(null);
       setSelected([]);
+      setBatchApproveOpen(false);
       setBatchRejectOpen(false);
       setBatchReason("");
       setCurrent(null);
@@ -94,16 +219,25 @@ export function ReviewPage() {
       </Typography.Title>
       <Alert type="info" showIcon message="生成结果先进入草稿。通过后才能执行。修改已确认内容会生成新版本并回到待审核。驳回必须填写原因。" />
       {query.isError ? <Alert type="error" showIcon message={errorText(query.error)} /> : null}
-      {message && !rejectOpen && !batchRejectOpen ? <Alert type={message.startsWith("已处理") ? "success" : "error"} showIcon message={message} /> : null}
+      {message && !rejectOpen && !batchRejectOpen && !batchApproveOpen ? <Alert type={message.startsWith("已处理") ? "success" : "error"} showIcon message={message} /> : null}
       <Tabs activeKey={tab} items={TABS} onChange={setTab} />
-      {tab === "pending_review" ? (
+      {tab === "draft" || tab === "pending_review" ? (
         <Space>
-          <Button type="primary" disabled={selected.length === 0} loading={batch.isPending} onClick={() => batch.mutate("approve")}>
-            批量通过
+          <Button type="primary" disabled={selected.length === 0} loading={batch.isPending} onClick={() => {
+            if (tab === "draft") {
+              setMessage(null);
+              setBatchApproveOpen(true);
+            } else {
+              batch.mutate("approve");
+            }
+          }}>
+            {tab === "draft" ? "批量审核通过" : "批量通过"}
           </Button>
-          <Button danger disabled={selected.length === 0} onClick={() => setBatchRejectOpen(true)}>
-            批量驳回
-          </Button>
+          {tab === "pending_review" && (
+            <Button danger disabled={selected.length === 0 || batch.isPending} onClick={() => setBatchRejectOpen(true)}>
+              批量驳回
+            </Button>
+          )}
           <Typography.Text type="secondary">已选 {selected.length} 条</Typography.Text>
         </Space>
       ) : null}
@@ -113,7 +247,7 @@ export function ReviewPage() {
         dataSource={query.data ?? []}
         locale={{ emptyText: "这一栏没有用例" }}
         rowSelection={
-          tab === "pending_review"
+          tab === "draft" || tab === "pending_review"
             ? { selectedRowKeys: selected, onChange: (keys) => setSelected(keys.map(String)) }
             : undefined
         }
@@ -122,6 +256,11 @@ export function ReviewPage() {
           onClick: () => {
             setCurrent(record);
             setName(record.name);
+            setDependencies(record.dependencies ?? []);
+            setPytestCode(record.pytestCode ?? "");
+            setLiveCode(record.pytestCode ?? "");
+            setGateFailure(null);
+            setGateDecision(null);
             setMessage(null);
           },
         })}
@@ -159,15 +298,85 @@ export function ReviewPage() {
               <Form.Item label="用例名称">
                 <Input value={name} onChange={(event) => setName(event.target.value)} />
               </Form.Item>
+              {hasPytestDraft ? <Form.Item label="pytest 代码">
+                <Input.TextArea rows={10} value={pytestCode} onChange={(event) => {
+                  setPytestCode(event.target.value);
+                  setGateFailure(null);
+                  setGateDecision(null);
+                }} />
+              </Form.Item> : <Form.Item label="前置用例">
+                <Select mode="multiple" value={dependencies} onChange={setDependencies}
+                  optionFilterProp="label"
+                  options={(dependencyCases.data ?? []).filter((item) => item.caseId !== current.caseId)
+                    .map((item) => ({ value: item.caseId, label: item.name }))} />
+              </Form.Item>}
             </Form>
+            {hasPytestDraft ? (
+              <div
+                data-testid="pytest-gate-panel"
+                style={{
+                  border: `1px solid ${gateBlocked ? "#ffa39e" : "#b7eb8f"}`,
+                  borderRadius: 8,
+                  padding: 12,
+                  background: gateBlocked ? "#fff2f0" : "#f6ffed",
+                }}
+              >
+                <Space align="center" wrap>
+                  <Typography.Text strong>pytest 基线门禁（US-07.2）</Typography.Text>
+                  {gateBlocked ? (
+                    <Tag color="error">已拦截 · {gateIssues.length} 项问题</Tag>
+                  ) : gateChecking ? (
+                    <Tag>校验中…</Tag>
+                  ) : validation.data?.valid ? (
+                    <Tag color="success">校验通过</Tag>
+                  ) : null}
+                  <Button size="small" loading={gateRunning} onClick={runGate}>
+                    运行门禁复核（写审计）
+                  </Button>
+                </Space>
+                {gateDecision ? (
+                  <Typography.Paragraph style={{ marginTop: 8, marginBottom: 0 }} type={gateDecision.allowed ? "success" : "danger"}>
+                    门禁决策：{gateDecision.allowed ? "pass 放行" : `block 拦截（${gateDecision.codes.join(" / ")}）`}
+                    {gateDecision.allowed ? "" : `　${gateDecision.reason}`}
+                  </Typography.Paragraph>
+                ) : null}
+                {gateFailure ? (
+                  <Typography.Paragraph style={{ marginTop: 8, marginBottom: 0 }} type="danger">
+                    {gateFailure.message}
+                  </Typography.Paragraph>
+                ) : null}
+                {gateIssues.length > 0 ? (
+                  <div style={{ marginTop: 8 }}>
+                    <IssueList issues={gateIssues} />
+                  </div>
+                ) : !gateChecking && validation.data?.valid ? (
+                  <Typography.Paragraph style={{ marginTop: 8, marginBottom: 0 }} type="secondary">
+                    语法、引用、模板变量与空断言均通过，可提交审核。
+                  </Typography.Paragraph>
+                ) : null}
+              </div>
+            ) : null}
             <Space wrap>
+              {current.method === "PYTEST" && current.reviewStatus === "confirmed" && (
+                <Button type="primary" onClick={async () => {
+                  try {
+                    await runSourceCase(current.id);
+                    navigate("/runs");
+                  } catch (error) { setMessage(errorText(error)); }
+                }}>隔离执行 pytest</Button>
+              )}
+              {current.method !== "PYTEST" && (current.reviewStatus === "draft" || current.reviewStatus === "rejected") && (
+                <Button onClick={() => draftGen.mutate()} loading={draftGen.isPending}>
+                  生成 pytest 草稿
+                </Button>
+              )}
               <Button onClick={() => act.mutate("edit")} loading={act.isPending}>
-                保存为新版本
+                保存修改
               </Button>
-              <Button onClick={() => act.mutate("submit")} disabled={current.reviewStatus !== "draft" && current.reviewStatus !== "rejected"}>
+              <Button onClick={() => act.mutate("submit")} disabled={gateBlocked || (current.reviewStatus !== "draft" && current.reviewStatus !== "rejected")} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
                 提交审核
               </Button>
-              <Button type="primary" onClick={() => act.mutate("approve")} disabled={current.reviewStatus !== "pending_review"}>
+              <Button type="primary" onClick={() => act.mutate("approve")} disabled={gateBlocked || current.reviewStatus !== "pending_review"} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
                 审核通过
               </Button>
               <Button danger onClick={() => setRejectOpen(true)} disabled={current.reviewStatus !== "pending_review"}>
@@ -199,6 +408,18 @@ export function ReviewPage() {
       >
         <Input.TextArea value={reason} onChange={(event) => setReason(event.target.value)} placeholder="必填" rows={4} />
         {message && rejectOpen ? <Alert style={{ marginTop: 12 }} type="error" message={message} /> : null}
+      </Modal>
+      <Modal
+        title="批量审核通过"
+        open={batchApproveOpen}
+        onCancel={() => setBatchApproveOpen(false)}
+        onOk={() => batch.mutate("submit_and_approve")}
+        okText="确认通过"
+        confirmLoading={batch.isPending}
+        okButtonProps={{ disabled: selected.length === 0 || batch.isPending }}
+      >
+        <Typography.Paragraph>将提交并通过选中的 {selected.length} 条草稿。审核通过后，用例将进入「已确认」。</Typography.Paragraph>
+        {message && batchApproveOpen ? <Alert type="error" showIcon message={message} /> : null}
       </Modal>
       <Modal
         title="批量驳回"

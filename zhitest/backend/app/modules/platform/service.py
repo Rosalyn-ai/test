@@ -27,7 +27,7 @@ from app.models.project import Project
 from app.models.testing import ApiEndpoint, RunResult, TestCase, TestCaseVersion, TestRun
 from app.models.user import User
 from app.modules.audit.service import write_audit
-from app.modules.projects.service import get_owned_project, validate_base_url
+from app.modules.projects.service import get_owned_project, get_writable_project, validate_base_url
 from app.modules.testing.service import (
     ACTIVE_RUN,
     WRITE_METHODS,
@@ -49,8 +49,10 @@ def prepare_run(
     versions: list[TestCaseVersion] | None,
     suite_id: uuid.UUID | None,
     idempotency_key: str | None,
+    coverage_endpoint: str | None = None,
 ) -> TestRun:
     project = get_owned_project(db, user, project_id)
+    db.refresh(project, with_for_update=True)
     _reject_archived(project)
     _reject_readonly(db, user, project)
     chosen = versions if versions is not None else executable_versions(db, project.id)
@@ -69,6 +71,7 @@ def prepare_run(
         ip=ip,
         suite_id=suite_id,
         base_url=base_url,
+        coverage_endpoint=coverage_endpoint,
     )
     if idempotency_key:
         run.idempotency_key = idempotency_key[:128]
@@ -99,27 +102,47 @@ def preview_openapi(raw: str) -> dict[str, Any]:
     from app.modules.ai.openapi_parser import parse_openapi_document
 
     try:
-        return parse_openapi_document(raw)
+        return parse_openapi_document(raw, include_empty_errors=True)
     except ValueError as exc:
         raise AppError(422, "VALIDATION_ERROR", str(exc)) from exc
 
 
-def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip: str | None) -> dict[str, Any]:
-    project = get_owned_project(db, user, project_id)
+def preview_project_openapi(db: Session, project_id: uuid.UUID, raw: str) -> dict[str, Any]:
     parsed = preview_openapi(raw)
-    incoming = parsed["endpoints"]
-    seen: set[tuple[str, str]] = set()
+    if parsed["errors"]:
+        return {**parsed, "diff": None}
+
+    current = db.scalars(
+        select(ApiEndpoint).where(ApiEndpoint.project_id == project_id, ApiEndpoint.disabled.is_(False))
+    ).all()
+    existing = {(endpoint.method, endpoint.path): endpoint.contract for endpoint in current}
+    incoming = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
+    existing_keys = existing.keys()
+    incoming_keys = incoming.keys()
+    added = incoming_keys - existing_keys
+    missing = existing_keys - incoming_keys
+    changed = {key for key in existing_keys & incoming_keys if existing[key] != incoming[key]}
+    return {
+        **parsed,
+        "diff": {
+            "added": [{"method": method, "path": path} for method, path in sorted(added)],
+            "changed": [{"method": method, "path": path} for method, path in sorted(changed)],
+            "missing": [{"method": method, "path": path} for method, path in sorted(missing)],
+        },
+    }
+
+
+def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip: str | None) -> dict[str, Any]:
+    project = get_writable_project(db, user, project_id)
+    parsed = preview_openapi(raw)
+    if parsed["errors"]:
+        raise AppError(422, "VALIDATION_ERROR", "接口文档存在错误，未导入", parsed["errors"])
+    endpoints = db.scalars(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id)).all()
+    existing = {(endpoint.method, endpoint.path): endpoint for endpoint in endpoints}
+    incoming = {(item["method"], item["path"]): item for item in parsed["endpoints"]}
     saved = 0
-    for item in incoming:
-        key = (str(item["method"]), str(item["path"]))
-        seen.add(key)
-        endpoint = db.scalar(
-            select(ApiEndpoint).where(
-                ApiEndpoint.project_id == project.id,
-                ApiEndpoint.method == key[0],
-                ApiEndpoint.path == key[1],
-            )
-        )
+    for key, item in incoming.items():
+        endpoint = existing.get(key)
         if endpoint is None:
             endpoint = ApiEndpoint(
                 project_id=project.id,
@@ -132,20 +155,24 @@ def confirm_openapi(db: Session, user: User, project_id: uuid.UUID, raw: str, ip
                 created_at=utcnow(),
             )
             db.add(endpoint)
-        else:
+        elif endpoint.contract != item:
             endpoint.spec_version += 1
             endpoint.contract = item
             endpoint.summary = str(item.get("summary") or "")[:200]
             endpoint.disabled = False
             _mark_cases_for_review(db, endpoint)
+        elif endpoint.disabled:
+            endpoint.disabled = False
+        else:
+            continue
         saved += 1
-    db.flush()
-    existing = list(db.scalars(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id)).all())
     disabled = 0
-    for endpoint in existing:
-        if (endpoint.method, endpoint.path) not in seen and not endpoint.disabled:
+    for key, endpoint in existing.items():
+        if key not in incoming and not endpoint.disabled:
             endpoint.disabled = True
+            _mark_cases_for_review(db, endpoint)
             disabled += 1
+    db.flush()
     write_audit(
         db,
         action="openapi.confirm",
@@ -177,7 +204,7 @@ def _mark_cases_for_review(db: Session, endpoint: ApiEndpoint) -> None:
                 name=latest.name,
                 description=latest.description,
                 scenario=latest.scenario,
-                basis="接口契约已更新，需要重新审核。历史执行仍指向旧版本。",
+                basis="接口已从契约中移除，需要重新审核。" if endpoint.disabled else "接口契约已更新，需要重新审核。历史执行仍指向旧版本。",
                 method=latest.method,
                 relative_path=latest.relative_path,
                 headers=latest.headers,
@@ -189,7 +216,7 @@ def _mark_cases_for_review(db: Session, endpoint: ApiEndpoint) -> None:
                 extract=list(latest.extract or []),
                 dependencies=list(latest.dependencies or []),
                 review_status="pending_review",
-                enabled=True,
+                enabled=latest.enabled,
                 origin=latest.origin,
                 created_by=latest.created_by,
                 created_at=utcnow(),
@@ -236,7 +263,7 @@ def suite_versions(db: Session, suite: Suite) -> list[TestCaseVersion]:
             .order_by(TestCaseVersion.version_number.desc())
             .limit(1)
         )
-        if version is None or version.review_status != "confirmed" or not version.assertions:
+        if version is None or version.method == "PYTEST" or version.review_status != "confirmed" or not version.assertions:
             raise AppError(422, "VALIDATION_ERROR", "用例集包含未确认或空断言用例")
         versions.append(version)
     return versions
@@ -418,19 +445,57 @@ def batch_review(
     reason: str | None,
     ip: str | None,
 ) -> int:
-    from app.modules.testing.service import approve_version, reject_version
+    from app.modules.testing.service import approve_version, reject_version, submit_review
 
     get_owned_project(db, user, project_id)
-    count = 0
-    for version_id in version_ids:
-        if action == "approve":
-            approve_version(db, user, version_id, ip)
-        elif action == "reject":
-            reject_version(db, user, version_id, reason or "", ip)
-        else:
-            raise AppError(422, "VALIDATION_ERROR", "批量操作只支持通过或驳回")
-        count += 1
-    return count
+    if action not in {"submit_and_approve", "approve", "reject"} or not version_ids:
+        raise AppError(422, "VALIDATION_ERROR", "请选择用例和有效的批量审核操作")
+
+    versions = {
+        version.id: version
+        for version in db.scalars(
+            select(TestCaseVersion)
+            .join(TestCase, TestCaseVersion.case_id == TestCase.id)
+            .where(TestCase.project_id == project_id, TestCaseVersion.id.in_(version_ids))
+            .order_by(TestCaseVersion.id)
+            .with_for_update(of=TestCaseVersion)
+        )
+    }
+    if versions.keys() != set(version_ids):
+        raise AppError(404, "NOT_FOUND", "部分用例不存在或不属于当前项目")
+
+    try:
+        with db.begin_nested():
+            for version_id in dict.fromkeys(version_ids):
+                version = versions[version_id]
+                name = version.name
+                if action == "submit_and_approve":
+                    if version.review_status != "draft":
+                        raise AppError(409, "CONFLICT", "只有草稿用例可以提交并通过")
+                    submit_review(db, user, version_id, ip)
+                if action == "reject":
+                    reject_version(db, user, version_id, reason or "", ip)
+                else:
+                    approve_version(db, user, version_id, ip)
+    except AppError as error:
+        details = error.details if isinstance(error.details, dict) else {}
+        if "decision" in details and "stage" in details:
+            write_audit(
+                db,
+                action="pytest.baseline_check",
+                actor_id=user.id,
+                resource_type="pytest_draft",
+                detail={key: details[key] for key in ("decision", "codes", "stage")},
+                ip=ip,
+            )
+            db.commit()
+        raise AppError(
+            error.status_code,
+            error.code,
+            f"「{name}」：{error.message}。本批次未更新用例。",
+            {**details, "versionId": str(version_id)},
+        ) from error
+    return len(versions)
 
 
 def list_notifications(db: Session, user: User) -> list[Notification]:
@@ -663,7 +728,15 @@ def dispatch_due_schedules(db: Session, user: User) -> int:
 
 def dependency_demo(db: Session, user: User, project_id: uuid.UUID) -> dict[str, str]:
     project = get_owned_project(db, user, project_id)
-    endpoint = db.scalar(select(ApiEndpoint).where(ApiEndpoint.project_id == project.id, ApiEndpoint.method == "POST"))
+    # 依赖链示例的请求内容写死为 /api/products，endpoint 必须显式匹配同一路径，
+    # 否则契约里有多个 POST 接口时会挂到错误接口上（影响 spec_version 关联）。
+    endpoint = db.scalar(
+        select(ApiEndpoint).where(
+            ApiEndpoint.project_id == project.id,
+            ApiEndpoint.method == "POST",
+            ApiEndpoint.path == "/api/products",
+        )
+    )
     detail = db.scalar(
         select(ApiEndpoint).where(ApiEndpoint.project_id == project.id, ApiEndpoint.path == "/api/products/{id}")
     )

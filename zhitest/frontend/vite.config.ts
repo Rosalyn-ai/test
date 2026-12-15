@@ -7,8 +7,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          antd: ["antd", "@ant-design/icons"],
-          echarts: ["echarts"],
+          framework: ["react", "react-dom", "react-router-dom", "@tanstack/react-query", "axios"],
+          forms: ["antd/es/form", "antd/es/input", "antd/es/select"],
+          echarts: ["echarts/core", "echarts/charts", "echarts/components", "echarts/renderers"],
         },
       },
     },
