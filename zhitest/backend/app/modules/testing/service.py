@@ -1241,6 +1241,9 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
             if target is None or endpoint is None or project is None:
                 last_error = "接口不存在"
                 break
+            if target.attempts >= 2:
+                last_error = "生成在重试期间中断，请重新提交生成任务"
+                break
             db.refresh(project)
             db.refresh(endpoint)
             if project.status == "archived" or endpoint.disabled:
@@ -1334,23 +1337,6 @@ def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dic
         )
     )
     db.flush()
-
-
-def claim_generation_task(db: Session) -> uuid.UUID | None:
-    task = db.scalar(
-        select(GenerationTask)
-        .where(GenerationTask.status == "queued")
-        .order_by(GenerationTask.created_at)
-        .with_for_update(skip_locked=True)
-        .limit(1)
-    )
-    if task is None:
-        return None
-    task.status = "running"
-    task.started_at = datetime.now(timezone.utc)
-    task_id = task.id
-    db.commit()
-    return task_id
 
 
 def claim_run(db: Session, worker_id: str) -> uuid.UUID | None:

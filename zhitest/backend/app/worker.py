@@ -11,12 +11,15 @@ import socket
 import time
 from threading import Thread
 
+from sqlalchemy import select, text
+
 from app.core.clock import utcnow
 from app.core.logging import setup_logging
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.execution.runner import execute_run
+from app.models.testing import GenerationTask
 from app.modules.testing.artifacts import ArtifactStore
-from app.modules.testing.service import claim_generation_task, claim_run, process_generation_task, process_next_report_analysis
+from app.modules.testing.service import claim_run, process_generation_task, process_next_report_analysis
 
 logger = logging.getLogger("zhitest.worker")
 
@@ -77,14 +80,40 @@ def _mark_run_failed(run_id: object) -> None:
         db.close()
 
 
+def tick_generation() -> bool:
+    with SessionLocal() as db:
+        candidates = list(db.scalars(
+            select(GenerationTask.id)
+            .where(GenerationTask.status.in_(["queued", "running"]))
+            .order_by(GenerationTask.created_at, GenerationTask.id)
+        ))
+    for task_id in candidates:
+        # The PostgreSQL session holds the lock across per-target commits.
+        # PostgreSQL releases it if the worker's connection closes unexpectedly.
+        lock_key = int.from_bytes(task_id.bytes[:8], signed=True)
+        with engine.connect() as connection:
+            locked = connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": lock_key})
+            if not locked:
+                continue
+            try:
+                connection.commit()
+                with SessionLocal(bind=connection) as db:
+                    process_generation_task(db, task_id)
+            finally:
+                try:
+                    connection.rollback()
+                    connection.execute(text("SELECT pg_advisory_unlock(:key)"), {"key": lock_key})
+                except Exception:
+                    connection.invalidate()
+                    raise
+        return True
+    return False
+
+
 def poll_generation() -> None:
     while True:
         try:
-            with SessionLocal() as db:
-                task_id = claim_generation_task(db)
-            if task_id is not None:
-                with SessionLocal() as db:
-                    process_generation_task(db, task_id)
+            if tick_generation():
                 continue
         except Exception:
             logger.exception("generation worker failed")

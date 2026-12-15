@@ -158,6 +158,44 @@ def test_generation_keeps_other_targets_when_one_fails(client: TestClient, db_se
     assert drafts
 
 
+def test_worker_resumes_interrupted_generation_without_duplicates(client: TestClient, monkeypatch) -> None:
+    from app.modules.ai.mock_provider import MockGenerationProvider
+    from app.worker import tick_generation
+
+    class WorkerInterrupted(BaseException):
+        pass
+
+    project_id = _project(client, "中断恢复")
+    assert client.post(f"/api/v1/projects/{project_id}/contract/demo").status_code == 200
+    created = client.post(f"/api/v1/projects/{project_id}/generation-tasks")
+    assert created.status_code == 202
+    task_url = f"/api/v1/generation-tasks/{created.json()['data']['id']}"
+    generate = MockGenerationProvider.generate
+    calls = []
+
+    def interrupted(provider, *, project_name, contract):
+        assert not tick_generation()
+        calls.append(contract["path"])
+        if len(calls) == 2:
+            raise WorkerInterrupted
+        return generate(provider, project_name=project_name, contract=contract)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MockGenerationProvider, "generate", interrupted)
+        with pytest.raises(WorkerInterrupted):
+            tick_generation()
+    paused = client.get(task_url).json()["data"]
+    completed = next(target for target in paused["targets"] if target["status"] == "succeeded")
+    assert paused["status"] == "running"
+    assert tick_generation()
+    finished = client.get(task_url).json()["data"]
+    assert finished["status"] == "succeeded"
+    assert finished["startedAt"] == paused["startedAt"]
+    assert completed in finished["targets"]
+    cases = client.get(f"/api/v1/projects/{project_id}/cases").json()["data"]["items"]
+    assert len(cases) == len({(case["method"], case["relativePath"], case["name"]) for case in cases})
+
+
 def test_write_confirmation_cancel_and_report(client: TestClient, db_session: Session) -> None:
     project_id = _project(client, "执行保护", "http://127.0.0.1:8765")
     _load_and_generate(client, project_id, db_session)
