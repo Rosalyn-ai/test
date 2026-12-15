@@ -5,7 +5,12 @@
 
 from __future__ import annotations
 
+import json
+from itertools import product
 from typing import Any
+
+GENERATION_CASE_GOAL = 20
+QUERY_COVERAGE_SCENARIO = "枚举与边界组合"
 
 
 class MockGenerationProvider:
@@ -37,6 +42,8 @@ class MockGenerationProvider:
         not_found = _not_found_case(method, path, contract, responses)
         if not_found is not None:
             cases.append(not_found)
+        if success is not None:
+            cases.extend(_query_coverage_cases(cases[0], contract, GENERATION_CASE_GOAL - len(cases)))
         return cases
 
 
@@ -244,8 +251,49 @@ def _sample_query(contract: dict[str, Any], *, invalid: bool) -> dict[str, Any]:
     for item in query:
         if not isinstance(item, dict) or item.get("required") is not True:
             continue
-        values[str(item["name"])] = 0 if invalid else 1
+        declared = _query_values(item)
+        values[str(item["name"])] = 0 if invalid else declared[0] if declared else 1
     return values
+
+
+def _query_values(field: dict[str, Any]) -> list[Any]:
+    enum = field.get("enum")
+    if isinstance(enum, list):
+        return list(dict.fromkeys(value for value in enum if type(value) in (str, bool, int, float)))[:GENERATION_CASE_GOAL]
+    low, high = field.get("minimum"), field.get("maximum")
+    if (field.get("type") == "integer" and type(low) is int and type(high) is int
+            and not field.get("exclusiveMinimum") and not field.get("exclusiveMaximum") and low <= high):
+        return list(dict.fromkeys((low, high, min(low + 1, high), max(high - 1, low), (low + high) // 2)))
+    default = field.get("default")
+    return [default] if type(default) in (str, bool, int, float) else []
+
+
+def _query_coverage_cases(base: dict[str, Any], contract: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    fields = {
+        field["name"]: values
+        for field in contract.get("query") or []
+        if field.get("name") and (values := _query_values(field))
+    }
+    drafts = []
+    seen = {json.dumps(base["query"], sort_keys=True)}
+    for values in product(*fields.values()):
+        query = {**base["query"], **dict(zip(fields, values))}
+        fingerprint = json.dumps(query, sort_keys=True)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        drafts.append({
+            **base,
+            "query": query,
+            "name": f"{base['method']} {base['relativePath']} 参数组合 {len(drafts) + 1}",
+            "scenario": QUERY_COVERAGE_SCENARIO,
+            "basis": "参数取自契约声明的枚举、整数边界或默认值。组合结果由审核人确认。",
+        })
+        if len(drafts) >= limit:
+            break
+    return drafts
 
 
 def _sample_path(contract: dict[str, Any], *, missing: bool) -> dict[str, Any]:

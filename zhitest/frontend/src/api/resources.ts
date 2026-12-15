@@ -49,6 +49,9 @@ export interface GenerationTask {
   model?: string | null;
   hasDetectionGuidance?: boolean;
   targetCount: number;
+  draftCount?: number;
+  caseGoalPerEndpoint?: number;
+  underGoalCount?: number;
   succeededCount: number;
   failedCount: number;
   error: string | null;

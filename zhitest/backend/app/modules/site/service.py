@@ -38,6 +38,7 @@ REQUEST_TIMEOUT = 10.0
 PROBE_WORKERS = 5
 
 SPEC_PATHS = (
+    "/.well-known/openapi.json",
     "/openapi.json",
     "/openapi.yaml",
     "/swagger.json",
@@ -157,6 +158,11 @@ def _text(response: httpx.Response, cap: int) -> str:
 
 def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
     normalized = parse_site_url(url)
+    supplied_path = urlsplit(url.strip()).path
+    direct_contract = (
+        supplied_path if supplied_path.startswith("/") and not supplied_path.startswith("//")
+        and supplied_path.lower().endswith((".json", ".yaml", ".yml")) else None
+    )
     with _client(transport) as client:
         response, chain = _follow_redirects(client, normalized)
         final_url = str(response.url)
@@ -193,7 +199,7 @@ def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[
             probe = _fetch_quiet(client, urljoin(final_url, path))
             probe_results.append({"path": path, "status": probe.status_code if probe is not None else None})
 
-        candidates = _probe_specs(client, final_url)
+        candidates = _probe_specs(client, final_url, direct_contract)
     return {
         "url": normalized,
         "finalUrl": final_url,
@@ -207,7 +213,7 @@ def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[
     }
 
 
-def _probe_specs(client: httpx.Client, base_url: str) -> list[dict[str, Any]]:
+def _probe_specs(client: httpx.Client, base_url: str, direct_contract: str | None = None) -> list[dict[str, Any]]:
     from app.modules.ai.openapi_parser import parse_openapi_document
 
     def probe(path: str) -> dict[str, Any]:
@@ -233,15 +239,19 @@ def _probe_specs(client: httpx.Client, base_url: str) -> list[dict[str, Any]]:
             return entry
         try:
             parsed = parse_openapi_document(raw)
-            entry["parseOk"] = True
+            entry["parseOk"] = not parsed["errors"]
             entry["endpointCount"] = len(parsed["endpoints"])
             entry["openapi"] = parsed["openapi"]
+            if parsed["errors"]:
+                error = parsed["errors"][0]
+                entry["error"] = f"{error['loc']}：{error['msg']}"
         except ValueError as exc:
             entry["error"] = str(exc)
         return entry
 
     with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
-        return list(pool.map(probe, SPEC_PATHS))
+        paths = tuple(dict.fromkeys((direct_contract, *SPEC_PATHS))) if direct_contract else SPEC_PATHS
+        return list(pool.map(probe, paths))
 
 
 def _scan_summary(detection: dict[str, Any]) -> dict[str, Any]:

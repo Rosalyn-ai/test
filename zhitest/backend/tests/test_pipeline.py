@@ -244,7 +244,8 @@ def test_auto_report_preserves_results_and_uses_run_guidance(
         contract = prompt["contract"]
         case = {
             "name": "功能测试", "method": contract["method"], "relativePath": contract["path"],
-            "pathParams": {"id": "p-1"}, "assertions": [{"type": "statusCode", "expected": 200}],
+            "pathParams": {"id": "p-1"},
+            "assertions": [{"type": "statusCode", "expected": next(int(code) for code in contract["responses"] if code.startswith("2"))}],
         }
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [case]})}}]})
 

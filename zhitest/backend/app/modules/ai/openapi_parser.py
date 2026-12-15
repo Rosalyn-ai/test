@@ -158,6 +158,10 @@ def _operation(
             "required": bool(parameter.get("required")),
         }
         if location == "query":
+            field.update({
+                key: schema[key] for key in ("enum", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+                if key in schema
+            })
             query.append(field)
         elif location == "path":
             name = str(parameter.get("name") or "")
@@ -264,7 +268,7 @@ def _schema(document: dict[str, Any], schema: Any, loc: str, seen: set[str] | No
         result["properties"] = properties
     if schema.get("required"):
         result["required"] = list(schema["required"])
-    for key in ("minimum", "maximum", "minLength", "maxLength", "example"):
+    for key in ("minimum", "maximum", "minLength", "maxLength", "example", "enum", "default", "exclusiveMinimum", "exclusiveMaximum"):
         if key in schema:
             result[key] = schema[key]
     return result
