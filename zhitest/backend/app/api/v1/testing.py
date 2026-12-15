@@ -18,6 +18,7 @@ from app.modules.testing.service import (
     edit_version,
     endpoint_payload,
     evaluate_pytest_baseline,
+    generate_pytest_draft_for_version,
     generation_payload,
     get_generation_task,
     get_run,
@@ -297,6 +298,19 @@ def edit(
     return success(version_payload(db, version), message)
 
 
+@router.post("/case-versions/{version_id}/pytest-draft")
+def create_pytest_draft(
+    version_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """US-07.1 补位：从接口用例的请求参数与断言生成 pytest 草稿并落库。"""
+    version = generate_pytest_draft_for_version(db, user, version_id, client_ip(request, settings))
+    return success(version_payload(db, version), "已生成 pytest 草稿")
+
+
 @router.post("/projects/{project_id}/runs", status_code=202)
 def start_run(
     project_id: uuid.UUID,
@@ -328,7 +342,15 @@ def runs(
 
     project = db.get(Project, project_id)
     name = project.name if project else None
-    return success({"items": [run_payload(db, item, project_name=name) for item in list_runs(db, user, project_id)]})
+    # 列表供轮询与表格使用，不返回结果响应体（明细页用 GET /runs/{run_id} 获取完整数据）。
+    return success(
+        {
+            "items": [
+                run_payload(db, item, project_name=name, with_response_body=False)
+                for item in list_runs(db, user, project_id)
+            ]
+        }
+    )
 
 
 @router.get("/runs/{run_id}")

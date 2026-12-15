@@ -354,6 +354,46 @@ def evaluate_pytest_baseline(
     return decision
 
 
+def generate_pytest_draft_for_version(
+    db: Session,
+    user: User,
+    version_id: uuid.UUID,
+    ip: str | None,
+) -> TestCaseVersion:
+    """US-07.1 补位：为接口用例生成 pytest 草稿并落库，随后走同一条审核门禁。
+
+    仅草稿/已驳回版本可生成；已确认用例需先编辑产生新版本再生成。
+    生成的草稿与模板变量写入 ``pytest_code`` / ``declared_variables``，
+    之后 submit / approve 即使不传参也会被门禁复检（见 ``_resolve_pytest_draft``）。
+    """
+    from app.modules.testing.pytest_generator import generate_pytest_draft
+
+    version = get_version_for_user(db, user, version_id)
+    _require_latest(db, version)
+    if version.method == "PYTEST":
+        raise AppError(409, "CONFLICT", "该用例已是 pytest 用例，无需生成草稿")
+    if version.review_status not in {"draft", "rejected"}:
+        raise AppError(409, "CONFLICT", "只有草稿或已驳回的用例可以生成 pytest 草稿")
+    code, declared = generate_pytest_draft(version)
+    version.pytest_code = code
+    version.declared_variables = declared
+    db.flush()
+    write_audit(
+        db,
+        action="pytest.draft_generated",
+        actor_id=user.id,
+        resource_type="pytest_draft",
+        detail={
+            "versionId": str(version.id),
+            "method": version.method,
+            "path": version.relative_path,
+            "declaredVariables": declared,
+        },
+        ip=ip,
+    )
+    return version
+
+
 def _enforce_pytest_baseline(
     db: Session,
     user: User,
@@ -888,7 +928,13 @@ def get_run(db: Session, user: User, run_id: uuid.UUID) -> TestRun:
     return run
 
 
-def run_payload(db: Session, run: TestRun, *, project_name: str | None = None) -> dict[str, object]:
+def run_payload(
+    db: Session,
+    run: TestRun,
+    *,
+    project_name: str | None = None,
+    with_response_body: bool = True,
+) -> dict[str, object]:
     rate, text = pass_rate(run.passed_count, run.assertion_failed_count)
     results = list(db.scalars(select(RunResult).where(RunResult.run_id == run.id).order_by(RunResult.ordinal)).all())
     return {
@@ -919,7 +965,8 @@ def run_payload(db: Session, run: TestRun, *, project_name: str | None = None) -
                 "status": item.status,
                 "request": item.request,
                 "responseStatus": item.response_status,
-                "responseBody": item.response_body,
+                # 响应体最长 20000 字符；列表轮询场景不需要，按需省略以减小响应体积。
+                "responseBody": item.response_body if with_response_body else None,
                 "errorClass": item.error_class,
                 "errorMessage": item.error_message,
                 "assertionResults": item.assertion_results,
@@ -975,7 +1022,17 @@ def list_reports(db: Session, user: User, project_id: uuid.UUID) -> list[dict[st
     reports = list(
         db.scalars(select(DataReport).where(DataReport.run_id.in_(runs)).order_by(DataReport.created_at.desc())).all()
     )
-    return [report_payload(item) for item in reports]
+    # 列表只返回索引所需的字段；完整明细（含响应体）由 GET /runs/{id}/report 单独获取，
+    # 避免把每份报告的全部 payload 都塞进列表响应。
+    return [
+        {
+            "id": str(item.id),
+            "runId": str(item.run_id),
+            "aiStatus": item.ai_status,
+            "createdAt": item.created_at.isoformat(),
+        }
+        for item in reports
+    ]
 
 
 def _model_report(db: Session, payload: dict[str, Any]) -> tuple[str, str, str | None]:

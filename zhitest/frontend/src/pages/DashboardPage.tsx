@@ -51,19 +51,19 @@ export function DashboardPage() {
         <Col xs={24} sm={12} xl={6}>
           <Card>
             <Statistic title="测试用例数量" value={data.caseCount} />
-            {data.caseCount === 0 && <div className="stat-note">暂无测试用例</div>}
+            <div className="stat-note">当前项目的用例总数</div>
           </Card>
         </Col>
         <Col xs={24} sm={12} xl={6}>
           <Card>
             <Statistic title="待审核数量" value={data.pendingReviewCount} />
-            {data.pendingReviewCount === 0 && <div className="stat-note">暂无待审核用例</div>}
+            <div className="stat-note">等待审核通过的用例数</div>
           </Card>
         </Col>
         <Col xs={24} sm={12} xl={6}>
           <Card>
             <Statistic title="失败用例数量" value={data.failedCaseCount} />
-            {!data.executionDataAvailable && <div className="stat-note">尚无执行记录</div>}
+            <div className="stat-note">最近执行中断言失败的用例数</div>
           </Card>
         </Col>
       </Row>
