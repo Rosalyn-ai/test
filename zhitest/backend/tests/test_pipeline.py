@@ -372,6 +372,20 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
             assert exported.headers["content-type"] == media_type
             assert exported.headers["content-disposition"].endswith(f'.{export_format}"')
             assert exported.content.startswith(signature)
+            if export_format == "pdf":
+                from app.execution.assertions import evaluate_assertions
+
+                checks = evaluate_assertions(
+                    [
+                        {"type": "statusCode", "expected": 200},
+                        {"type": "headerEquals", "header": "Content-Type", "expected": "application/pdf"},
+                        {"type": "headerContains", "header": "Content-Disposition", "expected": ".pdf"},
+                    ],
+                    status_code=exported.status_code,
+                    body_text="",
+                    response_headers=exported.headers.multi_items(),
+                )
+                assert len(checks) == 3 and all(check["passed"] for check in checks)
         from datetime import datetime
 
         from app.modules.testing.artifacts import ArtifactStore

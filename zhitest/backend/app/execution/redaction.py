@@ -15,7 +15,8 @@ KEYS = {
 
 
 def _sensitive(name: str) -> bool:
-    return re.sub(r"[^a-z0-9]", "", name.lower()) in KEYS
+    normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+    return normalized in KEYS or normalized.endswith(("token", "apikey", "sessionid", "secret"))
 
 
 def _redact(value):
@@ -46,10 +47,17 @@ def redact_record(outcome: dict, assertions: list[dict] | None = None) -> dict:
         request["url"] = _url(request["url"])
     for definition, assertion in zip(assertions or [], record.get("assertion_results", [])):
         path = str(definition.get("path") or "")
-        if any(_sensitive(part) for part in re.split(r"[.\[\]/]+", path)):
+        header = str(definition.get("header") or "")
+        if _sensitive(header) or any(_sensitive(part) for part in re.split(r"[.\[\]/]+", path)):
             for field in ("expected", "actual"):
                 if field in assertion:
                     assertion[field] = MASK
+        elif header.lower() == "location":
+            for field in ("expected", "actual"):
+                if isinstance(assertion.get(field), str):
+                    assertion[field] = _url(assertion[field])
+                elif isinstance(assertion.get(field), list):
+                    assertion[field] = [_url(value) for value in assertion[field]]
     body = outcome.get("response_body")
     if isinstance(body, str) and body:
         try:

@@ -44,7 +44,7 @@ def test_redirect_is_checked_before_contact_and_write_is_not_replayed(monkeypatc
     ))
     _, _, error, _ = runner._http_transport({"method": "GET", "url": "https://demo.example/start"})
     assert error == "ssrf_redirect"
-    status, _, error, _ = runner._http_transport({"method": "POST", "url": "https://demo.example/start"})
+    status, _, error, _ = runner._http_transport({"method": "POST", "url": "https://demo.example/start"})[:4]
     assert status == 307 and error is None
     assert requests == ["GET", "POST"]
 

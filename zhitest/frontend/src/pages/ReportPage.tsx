@@ -227,7 +227,11 @@ export function ReportPage() {
               <List.Item>
                 <List.Item.Meta
                   title={`${item.request.method ?? ""} ${item.request.url ?? ""} · ${item.status} · HTTP ${item.responseStatus ?? "—"}`}
-                  description={item.assertionResults.map((assertion) => assertion.message).join("；") || item.errorMessage}
+                  description={item.assertionResults.map((assertion) => {
+                    if (!assertion.header) return assertion.message;
+                    const actual = Array.isArray(assertion.actual) ? assertion.actual.join(" | ") : assertion.actual;
+                    return `${assertion.message}，预期 ${assertion.expected ?? "存在"}，实际 ${actual ?? "未返回"}`;
+                  }).join("；") || item.errorMessage}
                 />
               </List.Item>
             )}

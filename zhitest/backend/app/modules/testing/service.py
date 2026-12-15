@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
+from app.execution.assertions import HEADER_ASSERTIONS, validate_header_assertion
 from app.models.project import Project
 from app.modules.ai.mock_provider import GENERATION_CASE_GOAL, QUERY_COVERAGE_SCENARIO, MockGenerationProvider
 from app.models.testing import (
@@ -656,6 +657,13 @@ def edit_version(
     }
     if not proposed["name"]:
         raise AppError(422, "VALIDATION_ERROR", "用例名称不能为空")
+    if assertions is not None:
+        try:
+            for assertion in assertions:
+                if assertion.get("type") in HEADER_ASSERTIONS:
+                    validate_header_assertion(assertion)
+        except ValueError as error:
+            raise AppError(422, "VALIDATION_ERROR", str(error)) from error
     meta_values: dict[str, Any] = {
         "name": name,
         "description": description,
@@ -1187,11 +1195,13 @@ def validate_generated_case(case: dict[str, Any], contract: dict[str, Any]) -> N
     assertions = case.get("assertions")
     if not isinstance(assertions, list) or not assertions:
         raise ValueError(f"用例「{name}」: 无断言用例")
-    allowed = {"statusCode", "jsonType", "equals", "range"}
+    allowed = {"statusCode", "jsonType", "equals", "range"} | HEADER_ASSERTIONS
     for assertion in assertions:
         kind = assertion.get("type") if isinstance(assertion, dict) else None
         if kind not in allowed:
             raise ValueError(f"用例「{name}」: 不支持的断言类型 {kind!r}")
+        if kind in HEADER_ASSERTIONS:
+            validate_header_assertion(assertion)
         responses = contract.get("responses") or {}
         if kind == "statusCode" and responses:
             expected = assertion.get("expected")

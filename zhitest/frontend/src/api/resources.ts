@@ -59,6 +59,7 @@ export interface GenerationTask {
 
 export interface Assertion {
   type: string;
+  header?: string;
   expected?: unknown;
   path?: string;
   minimum?: number;
@@ -111,7 +112,7 @@ export interface RunItem {
     request: { method?: string; url?: string; body?: unknown };
     // 列表接口不再返回响应体（体积优化），仅 GET /runs/{run_id} 明细返回。
     responseBody?: string | null;
-    assertionResults: { type: string; passed: boolean; message: string; errorClass: string | null; expected: unknown; actual: unknown }[];
+    assertionResults: { type: string; header?: string; passed: boolean; message: string; errorClass: string | null; expected: unknown; actual: unknown }[];
   }[];
 }
 

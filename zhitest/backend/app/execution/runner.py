@@ -27,7 +27,9 @@ from app.modules.testing.service import _write_report, assert_base_url_allowed
 
 logger = logging.getLogger("zhitest.runner")
 
-Transport = Callable[[dict[str, Any]], tuple[int | None, str, str | None, str | None]]
+BasicResponse = tuple[int | None, str, str | None, str | None]
+HeaderResponse = tuple[int | None, str, str | None, str | None, list[tuple[str, str]]]
+Transport = Callable[[dict[str, Any]], BasicResponse | HeaderResponse]
 READ_METHODS = {"GET", "HEAD"}
 
 
@@ -233,10 +235,14 @@ def _execute_case(base_url: str, version: TestCaseVersion, transport: Transport)
         assert_base_url_allowed(url)
     except Exception as exc:
         return _error_outcome(request, "target_rejected", str(exc), 1)
-    status, body, error_class, error_message = transport(request)
+    result = transport(request)
+    status, body, error_class, error_message = result[:4]
     if error_class:
         return _error_outcome(request, error_class, error_message or error_class, 1, status, body)
-    assertions = evaluate_assertions(list(version.assertions or []), status_code=status, body_text=body)
+    assertions = evaluate_assertions(
+        list(version.assertions or []), status_code=status, body_text=body,
+        response_headers=result[4] if len(result) == 5 else None,
+    )
     passed = all(item["passed"] for item in assertions) if assertions else False
     return {
         "status": "passed" if passed else "assertion_failed",
@@ -371,7 +377,7 @@ def _build_url(base_url: str, path: str, path_params: dict[str, Any]) -> str:
     return urljoin(base_url.rstrip("/") + "/", rendered.lstrip("/"))
 
 
-def _http_transport(request: dict[str, Any]) -> tuple[int | None, str, str | None, str | None]:
+def _http_transport(request: dict[str, Any]) -> BasicResponse | HeaderResponse:
     timeout = float(request.get("timeout") or 30)
     try:
         # trust_env=False：测试流量必须直连被测目标，不能走宿主机的系统代理
@@ -399,7 +405,9 @@ def _http_transport(request: dict[str, Any]) -> tuple[int | None, str, str | Non
         return None, "", "timeout", "请求超时"
     except httpx.TransportError as exc:
         return None, "", "connect_error", str(exc)
-    return response.status_code, response.text, None, None
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    body = "" if media_type in {"application/pdf", "application/octet-stream"} or media_type.startswith("image/") else response.text
+    return response.status_code, body, None, None, response.headers.multi_items()
 
 
 def counts_from_results(db: Session, run: TestRun) -> None:

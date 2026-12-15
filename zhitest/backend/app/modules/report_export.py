@@ -29,6 +29,15 @@ def _safe(value: Any, default: str = "—") -> str:
     return str(value)
 
 
+def _assertion_evidence(assertion: dict[str, Any]) -> str:
+    message = _safe(assertion.get("message"))
+    if not assertion.get("header"):
+        return message
+    actual = assertion.get("actual")
+    actual_text = " | ".join(str(value) for value in actual) if isinstance(actual, list) else _safe(actual, "未返回")
+    expected = assertion.get("expected")
+    return f"{message}，预期 {_safe(expected, '存在')}，实际 {actual_text}"
+
 def _summary_rows(payload: dict[str, Any]) -> list[tuple[str, str]]:
     data = payload.get("data") or {}
     snapshot = data.get("snapshot") or {}
@@ -130,7 +139,7 @@ def render_pdf(payload: dict[str, Any]) -> bytes:
         assertions = item.get("assertionResults") or []
         for assertion in assertions:
             mark = "通过" if assertion.get("passed") else "失败"
-            msg = _safe(assertion.get("message"))
+            msg = _assertion_evidence(assertion)
             story.append(Paragraph(html.escape(f"    [{mark}] {msg}"), body_style))
         if item.get("errorMessage"):
             story.append(Paragraph(html.escape(f"    错误：{_safe(item.get('errorMessage'))}"), body_style))
@@ -239,7 +248,7 @@ def render_html(payload: dict[str, Any], *, shared: bool = False) -> str:
     for item in results:
         request = item.get("request") or {}
         assertions = "；".join(
-            f"{'通过' if a.get('passed') else '失败'} {_safe(a.get('message'))}"
+            f"{'通过' if a.get('passed') else '失败'} {_assertion_evidence(a)}"
             for a in (item.get("assertionResults") or [])
         )
         details = assertions

@@ -67,6 +67,15 @@ def _happy_case(
     status: int,
 ) -> dict[str, Any]:
     assertions: list[dict[str, Any]] = [{"type": "statusCode", "expected": status}]
+    declared = (contract.get("responseHeaders") or {}).get(str(status), {})
+    for header in declared.get("requiredNames", []):
+        if header != "content-type":
+            assertions.append({"type": "headerExists", "header": header})
+    media = declared.get("mediaTypes", [])
+    if len(media) == 1:
+        assertions.append({"type": "headerContains", "header": "content-type", "expected": media[0]})
+    elif media or "content-type" in declared.get("requiredNames", []):
+        assertions.append({"type": "headerExists", "header": "content-type"})
     if isinstance(response_schema, dict):
         properties = response_schema.get("properties") or {}
         if isinstance(properties, dict):
