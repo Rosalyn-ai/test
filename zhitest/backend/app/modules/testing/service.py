@@ -1161,7 +1161,13 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
     db.flush()
     from app.modules.platform.service import notify, record_defect_candidates
 
-    notify(db, run.created_by, "执行完成", f"任务 {run.status}，断言通过率 {text}")
+    abnormal = run.status in {"failed", "aborted"} or run.execution_error_count > 0
+    elapsed = (run.finished_at or created_at) - (run.started_at or run.created_at)
+    summary = (f"通过 {run.passed_count}，失败 {run.assertion_failed_count}，"
+               f"执行错误 {run.execution_error_count}，耗时 {elapsed.total_seconds():.1f} 秒")
+    if run.status == "cancelled":
+        summary = "已取消 · " + summary
+    notify(db, run.created_by, run.project_id, "error" if abnormal else "completed", run.id, summary)
     record_defect_candidates(db, run)
     return report
 

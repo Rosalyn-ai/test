@@ -432,7 +432,16 @@ export interface MemberItem {
   role: string;
 }
 
+export interface QuietHours {
+  start: string;
+  end: string;
+}
+
 export interface NotificationItem {
+  kind: "completed" | "error" | "high" | null;
+  projectId: string | null;
+  targetId: string | null;
+  eventCount: number;
   id: string;
   title: string;
   body: string;
@@ -519,7 +528,15 @@ export function batchReview(projectId: string, action: "submit_and_approve" | "a
 }
 
 export function listNotifications() {
-  return unwrap<{ items: NotificationItem[]; unreadCount: number }>(http.get("/notifications"));
+  return unwrap<{ items: NotificationItem[]; unreadCount: number; quietHours: QuietHours | null }>(http.get("/notifications"));
+}
+
+export function saveQuietHours(hours: QuietHours | null) {
+  return unwrap<{ quietHours: QuietHours | null }>(http.put("/notifications/quiet-hours", hours));
+}
+
+export function flagHighRisk(id: string) {
+  return unwrap<DefectItem>(http.post(`/defects/${id}/high-risk`));
 }
 
 export function markNotificationRead(id: string) {

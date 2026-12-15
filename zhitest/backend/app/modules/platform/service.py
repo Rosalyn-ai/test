@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -497,43 +497,99 @@ def batch_review(
     return len(versions)
 
 
-def list_notifications(db: Session, user: User) -> list[Notification]:
-    return list(
-        db.scalars(select(Notification).where(Notification.user_id == user.id).order_by(Notification.created_at.desc()).limit(50)).all()
+def _inbox(user: User):
+    owned = select(Project.id).where(Project.owner_id == user.id)
+    return select(Notification).where(
+        Notification.user_id == user.id,
+        or_(Notification.project_id.is_(None), Notification.project_id.in_(owned)),
+        or_(Notification.deliver_at.is_(None), Notification.deliver_at <= utcnow()),
     )
 
 
+def list_notifications(db: Session, user: User) -> tuple[list[Notification], int]:
+    inbox = _inbox(user)
+    unread = inbox.where(Notification.read_at.is_(None)).with_only_columns(func.count(Notification.id))
+    recent = inbox.order_by(func.coalesce(Notification.deliver_at, Notification.created_at).desc()).limit(50)
+    return list(db.scalars(recent)), db.scalar(unread) or 0
+
+
 def notification_payload(item: Notification) -> dict[str, Any]:
+    prefix = f"共 {item.event_count} 条，最新：" if item.event_count > 1 else ""
     return {
         "id": str(item.id),
         "title": item.title,
-        "body": item.body,
+        "body": prefix + item.body,
+        "projectId": str(item.project_id) if item.project_id else None,
+        "targetId": str(item.target_id) if item.target_id else None,
+        "kind": item.kind,
+        "eventCount": item.event_count,
         "readAt": item.read_at.isoformat() if item.read_at else None,
         "createdAt": item.created_at.isoformat(),
     }
 
 
 def mark_notification_read(db: Session, user: User, notification_id: uuid.UUID) -> Notification:
-    item = db.get(Notification, notification_id)
-    if item is None or item.user_id != user.id:
+    item = db.scalar(_inbox(user).where(Notification.id == notification_id).with_for_update())
+    if item is None:
         raise AppError(404, "NOT_FOUND", "通知不存在")
+    if item.target_id:
+        target = db.get(DefectCandidate if item.kind == "high" else TestRun, item.target_id)
+        if target is None or target.project_id != item.project_id:
+            raise AppError(404, "NOT_FOUND", "通知目标不存在")
+        get_owned_project(db, user, target.project_id)
     if item.read_at is None:
         item.read_at = utcnow()
     return item
 
 
 def mark_all_notifications_read(db: Session, user: User) -> int:
-    rows = list(db.scalars(select(Notification).where(Notification.user_id == user.id, Notification.read_at.is_(None))).all())
+    rows = list(db.scalars(_inbox(user).where(Notification.read_at.is_(None))))
     now = utcnow()
     for item in rows:
         item.read_at = now
     return len(rows)
 
 
-def notify(db: Session, user_id: uuid.UUID | None, title: str, body: str) -> None:
+def _quiet_until(now: datetime, hours: dict[str, str] | None) -> datetime | None:
+    if not hours:
+        return None
+    local = now.astimezone(timezone(timedelta(hours=8)))
+    start, end = time.fromisoformat(hours["start"]), time.fromisoformat(hours["end"])
+    clock = local.time()
+    if start < end and not start <= clock < end:
+        return None
+    if start > end and end <= clock < start:
+        return None
+    day = local.date() + timedelta(days=int(clock >= end))
+    return datetime.combine(day, end, tzinfo=local.tzinfo).astimezone(timezone.utc)
+
+
+def notify(db: Session, user_id: uuid.UUID | None, project_id: uuid.UUID,
+           kind: str, target_id: uuid.UUID, body: str) -> None:
     if user_id is None:
         return
-    db.add(Notification(user_id=user_id, title=title, body=body, created_at=utcnow()))
+    # 同一收件人的并发写入串行处理，首次通知也不会重复建组。
+    user = db.get(User, user_id, with_for_update=True)
+    if user is None:
+        return
+    now = utcnow()
+    title = {"completed": "执行完成", "error": "执行异常", "high": "高危缺陷提醒"}[kind]
+    until = None if kind == "high" else _quiet_until(now, user.quiet_hours)
+    if kind != "high":
+        window = (Notification.deliver_at == until) if until else (
+            Notification.deliver_at.is_(None) & (Notification.created_at > now - timedelta(seconds=30))
+        )
+        previous = db.scalar(select(Notification).where(
+            Notification.user_id == user_id, Notification.project_id == project_id,
+            Notification.kind == kind, Notification.read_at.is_(None), window,
+        ).order_by(Notification.created_at.desc()).limit(1).with_for_update())
+        if previous:
+            previous.event_count += 1
+            previous.body, previous.target_id = body, target_id
+            return
+    db.add(Notification(user_id=user_id, project_id=project_id, kind=kind, title=title,
+                        target_id=target_id, body=body, created_at=now, deliver_at=until))
+    db.flush()
 
 
 def record_defect_candidates(db: Session, run: TestRun) -> int:
@@ -587,6 +643,17 @@ def get_defect(db: Session, user: User, defect_id: uuid.UUID) -> DefectCandidate
     if item is None:
         raise AppError(404, "NOT_FOUND", "候选缺陷不存在")
     get_owned_project(db, user, item.project_id)
+    return item
+
+
+def flag_high_risk(db: Session, user: User, defect_id: uuid.UUID) -> DefectCandidate:
+    item = get_defect(db, user, defect_id)
+    db.refresh(item, with_for_update=True)
+    if item.status == "dismissed":
+        raise AppError(409, "CONFLICT", "已排除的候选不能标为高危")
+    if item.detail.get("severity") != "high":
+        item.detail = {**item.detail, "severity": "high"}
+        notify(db, user.id, item.project_id, "high", item.id, f"高危候选待复核：{item.title}")
     return item
 
 

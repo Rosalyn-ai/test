@@ -10,11 +10,12 @@ import {
   SettingOutlined,
   UserOutlined,
 } from "@ant-design/icons";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Avatar, Badge, Breadcrumb, Button, Dropdown, Layout, List, Menu, Select, Space, Switch, theme } from "antd";
 import { useEffect, useMemo } from "react";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
-import { listNotifications, listProjects, markNotificationRead } from "../api/resources";
+import { listNotifications, listProjects } from "../api/resources";
+import { useOpenNotification } from "../hooks/useOpenNotification";
 import { formatTime } from "../utils/format";
 import { useUiStore } from "../stores/ui";
 import { useCurrentUser } from "./current-user";
@@ -60,7 +61,7 @@ function crumb(pathname: string): string[] {
 export function AdminLayout() {
   const navigate = useNavigate();
   const location = useLocation();
-  const queryClient = useQueryClient();
+  const openNotification = useOpenNotification();
   const { token } = theme.useToken();
   const user = useCurrentUser();
   const themeMode = useUiStore((state) => state.theme);
@@ -148,18 +149,7 @@ export function AdminLayout() {
                       renderItem={(item) => (
                         <List.Item
                           style={{ cursor: "pointer" }}
-                          onClick={async () => {
-                            if (!item.readAt) {
-                              // 标记失败（如会话过期）不应阻断跳转，也不产生未处理的 Promise 异常。
-                              try {
-                                await markNotificationRead(item.id);
-                                await queryClient.invalidateQueries({ queryKey: ["notifications"] });
-                              } catch {
-                                // 忽略标记失败，用户仍可进入通知页查看。
-                              }
-                            }
-                            navigate("/notifications");
-                          }}
+                          onClick={() => openNotification(item.id)}
                         >
                           <List.Item.Meta title={item.readAt ? item.title : `未读 · ${item.title}`} description={`${item.body} · ${formatTime(item.createdAt)}`} />
                         </List.Item>

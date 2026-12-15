@@ -25,6 +25,7 @@ from app.modules.platform.service import (
     delete_project,
     dependency_demo,
     environment_payload,
+    flag_high_risk,
     get_defect,
     list_defects,
     list_environments,
@@ -369,9 +370,26 @@ def batch(
 
 @router.get("/notifications")
 def notifications(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, object]:
-    rows = list_notifications(db, user)
-    items = [notification_payload(item) for item in rows]
-    return success({"items": items, "unreadCount": sum(1 for item in items if item["readAt"] is None)})
+    rows, unread = list_notifications(db, user)
+    return success({"items": [notification_payload(item) for item in rows],
+                    "unreadCount": unread, "quietHours": user.quiet_hours})
+
+
+class QuietHours(BaseModel):
+    start: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    end: str = Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+@router.put("/notifications/quiet-hours")
+def set_quiet_hours(
+    body: QuietHours | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    if body and body.start == body.end:
+        raise AppError(422, "VALIDATION_ERROR", "开始和结束时间不能相同")
+    user.quiet_hours = body.model_dump() if body else None
+    return success({"quietHours": user.quiet_hours})
 
 
 @router.post("/notifications/{notification_id}/read")
@@ -399,6 +417,15 @@ def defects(project_id: uuid.UUID, db: Session = Depends(get_db), user: User = D
 @router.get("/defects/{defect_id}")
 def defect_detail(defect_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, object]:
     return success(defect_payload(get_defect(db, user, defect_id)))
+
+
+@router.post("/defects/{defect_id}/high-risk")
+def high_risk(
+    defect_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    return success(defect_payload(flag_high_risk(db, user, defect_id)), "已标记高危候选")
 
 
 @router.post("/defects/{defect_id}/status")
