@@ -30,6 +30,7 @@ from app.modules.testing.service import (
     reject_version,
     report_for_run,
     report_payload,
+    regenerate_report_analysis,
     run_payload,
     submit_review,
     version_payload,
@@ -40,6 +41,10 @@ router = APIRouter()
 
 class RejectBody(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
+
+
+class GenerationBody(BaseModel):
+    detectionGuidance: str | None = Field(default=None, max_length=3000)
 
 
 class PytestValidateBody(BaseModel):
@@ -81,8 +86,7 @@ class EditBody(BaseModel):
     timeout_seconds: int | None = Field(default=None, alias="timeout")
     assertions: list[dict] | None = None
     extract: list[dict] | None = None
-    dependencies: list[str] | None = None
-
+    dependencies: list[uuid.UUID] | None = Field(default=None, max_length=300)
     # US-07.2：修改时可直接替换 pytest 草稿，新版本继承未改动的部分，
     # 并回到待审核状态受同一套基线门禁约束。
     pytestCode: str | None = Field(default=None, max_length=100000)
@@ -125,11 +129,15 @@ def endpoints(
 def generate(
     project_id: uuid.UUID,
     request: Request,
+    body: GenerationBody | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     user: User = Depends(get_current_user),
 ) -> dict[str, object]:
-    task = create_generation_task(db, user, project_id, client_ip(request, settings))
+    task = create_generation_task(
+        db, user, project_id, client_ip(request, settings),
+        detection_guidance=body.detectionGuidance if body else None,
+    )
     return success(generation_payload(db, task), "生成任务已入队")
 
 
@@ -279,7 +287,7 @@ def edit(
         timeout_seconds=body.timeout_seconds,
         assertions=body.assertions,
         extract=body.extract,
-        dependencies=body.dependencies,
+        dependencies=[str(item) for item in body.dependencies] if body.dependencies is not None else None,
         ip=client_ip(request, settings),
         pytest_code=body.pytestCode,
         declared_variables=body.declaredVariables,
@@ -346,6 +354,15 @@ def cancel(
 ) -> dict[str, object]:
     run = cancel_run(db, user, run_id, client_ip(request, settings))
     return success(run_payload(db, run), "已请求取消")
+
+
+@router.post("/runs/{run_id}/report/analysis")
+def rerun_report_analysis(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    return success(report_payload(regenerate_report_analysis(db, user, run_id)))
 
 
 @router.get("/runs/{run_id}/report")

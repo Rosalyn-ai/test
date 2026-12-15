@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
+
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -36,12 +38,16 @@ def execute_run(
     run = db.get(TestRun, run_id)
     if run is None or run.status not in {"running", "cancelling"}:
         return
+    if run.snapshot.get("mode") == "pytest":
+        _execute_source_run(db, run)
+        return
     project = db.get(Project, run.project_id)
     if project is None:
         _finish(db, run, "failed", "项目不存在", coverage_transport)
         return
+    base_url = run.snapshot.get("baseUrl") or project.base_url
     try:
-        assert_base_url_allowed(project.base_url)
+        assert_base_url_allowed(base_url)
     except Exception as exc:
         _finish(db, run, "aborted", str(exc), coverage_transport)
         return
@@ -56,16 +62,18 @@ def execute_run(
     aborted = False
     failed_cases: set[str] = set()
     variables: dict[str, Any] = {}
+    buffered: dict[int, dict[str, Any]] = {}
     for index, version in enumerate(versions, start=1):
         db.refresh(run)
         now = utcnow()
         run.heartbeat_at = now
         run.lease_expires_at = now + timedelta(seconds=60)
-        if run.cancel_requested or run.status == "cancelling":
+        # A dispatched batch may already have responses. Persist them before cancelling.
+        if index not in buffered and (run.cancel_requested or run.status == "cancelling"):
             _skip_rest(db, run, versions[index - 1 :], index, "用户取消")
             _finish(db, run, "cancelled", "用户取消", coverage_transport)
             return
-        if aborted:
+        if index not in buffered and aborted:
             _skip_rest(db, run, versions[index - 1 :], index, "环境异常")
             _finish(db, run, "aborted", "连续连接失败，已中止", coverage_transport)
             return
@@ -87,10 +95,9 @@ def execute_run(
             failed_cases.add(str(version.case_id))
             db.commit()
             continue
-        outcome = _execute_case(project.base_url, rendered, sender)
-        if outcome["error_class"] in {"connect_error", "timeout"} and version.method in READ_METHODS and outcome["attempt_count"] == 1:
-            outcome = _execute_case(project.base_url, version, sender)
-            outcome["attempt_count"] = 2
+        if index not in buffered:
+            buffered.update(_execute_read_batch(base_url, versions, index, variables, sender))
+        outcome = buffered.pop(index) if index in buffered else _execute_with_retry(base_url, rendered, sender)
         _save_result(db, run, version, index, outcome)
         if outcome["error_class"] in {"connect_error", "timeout"}:
             consecutive_connect_failures += 1
@@ -111,6 +118,66 @@ def execute_run(
         _finish(db, run, "cancelled", "用户取消", coverage_transport)
         return
     _finish(db, run, "succeeded", None, coverage_transport)
+
+
+def _execute_with_retry(base_url: str, rendered: Any, sender: Transport) -> dict[str, Any]:
+    outcome = _execute_case(base_url, rendered, sender)
+    if outcome["error_class"] in {"connect_error", "timeout"} and rendered.method in READ_METHODS:
+        outcome = _execute_case(base_url, rendered, sender)
+        outcome["attempt_count"] = 2
+    return outcome
+
+
+def _execute_source_run(db: Session, run: TestRun) -> None:
+    from app.execution.source_runner import execute_source_test
+    from app.models.testing import SourceSnapshot
+
+    version = db.get(TestCaseVersion, uuid.UUID(run.snapshot["caseVersionIds"][0]))
+    if version is None or not version.pytest_code:
+        _finish(db, run, "failed", "找不到已审核的 pytest 版本")
+        return
+    if run.cancel_requested or run.status == "cancelling":
+        _skip_rest(db, run, [version], 1, "用户取消")
+        _finish(db, run, "cancelled", "用户取消")
+        return
+    snapshot = db.get(SourceSnapshot, (run.project_id, run.snapshot["snapshotId"]))
+    if snapshot is None:
+        _finish(db, run, "failed", "源码快照不存在")
+        return
+    request = {"method": "PYTEST", "url": version.relative_path, "snapshotId": snapshot.digest}
+    code, output, run.coverage = execute_source_test(snapshot.archive, version.pytest_code)
+    if code in {0, 1}:
+        outcome = {
+            **_error_outcome(request, "pytest_failed" if code else None, "pytest 断言失败" if code else None, 1, body=output),
+            "status": "assertion_failed" if code else "passed",
+        }
+    else:
+        outcome = _error_outcome(request, "pytest_execution_error", output[:200], 1, body=output)
+    _save_result(db, run, version, 1, outcome)
+    db.commit()
+    _finish(db, run, "succeeded" if code in {0, 1} else "failed", None if code in {0, 1} else output[:200])
+
+
+def _execute_read_batch(
+    base_url: str,
+    versions: list[TestCaseVersion],
+    index: int,
+    variables: dict[str, Any],
+    sender: Transport,
+) -> dict[int, dict[str, Any]]:
+    requests = []
+    for version in versions[index - 1 : index + 4]:
+        if version.method not in READ_METHODS or version.dependencies or version.extract:
+            break
+        try:
+            requests.append(_render_version(version, variables))
+        except AppError:
+            break
+    if len(requests) < 2:
+        return {}
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(_execute_with_retry, base_url, request, sender) for request in requests]
+        return {ordinal: future.result() for ordinal, future in enumerate(futures, start=index)}
 
 
 def _render_version(version: TestCaseVersion, variables: dict[str, Any]) -> Any:
@@ -255,15 +322,23 @@ def _finish(
     reason: str | None,
     coverage_transport: httpx.BaseTransport | None = None,
 ) -> None:
+    db.flush()
+    db.refresh(run, with_for_update=True)
+    if run.status not in {"running", "cancelling"}:
+        db.rollback()
+        return
+    if run.status == "cancelling" or run.cancel_requested:
+        status, reason = "cancelled", "用户取消"
     run.status = status
     run.abort_reason = reason
     run.finished_at = datetime.now(timezone.utc)
     # US-08.3：覆盖率采集放在写报告之前，结果随报告一起持久化。
     # 覆盖工具故障绝不影响 run.status / 计数 / 结果，因此这里再兜一层异常处理。
     try:
-        run.coverage = collect_coverage(
-            run.snapshot.get("coverageEndpoint"), transport=coverage_transport
-        )
+        if run.snapshot.get("mode") != "pytest":
+            run.coverage = collect_coverage(
+                run.snapshot.get("coverageEndpoint"), transport=coverage_transport
+            )
     except Exception as exc:  # noqa: BLE001 - 覆盖率不得影响执行结果
         logger.warning("覆盖率采集失败 run=%s: %s", run.id, exc)
         run.coverage = {

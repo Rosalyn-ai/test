@@ -50,6 +50,16 @@ export function SuitePage() {
     onError: (error: unknown) => setMessage(errorText(error)),
   });
 
+  function moveCase(index: number, direction: -1 | 1) {
+    setCaseIds((current) => {
+      const neighbor = index + direction;
+      if (neighbor < 0 || neighbor >= current.length) return current;
+      const ordered = [...current];
+      [ordered[index], ordered[neighbor]] = [ordered[neighbor], ordered[index]];
+      return ordered;
+    });
+  }
+
   if (!projectId) {
     return <Alert type="info" showIcon message="请先选择项目。" />;
   }
@@ -77,7 +87,13 @@ export function SuitePage() {
         renderItem={(item) => (
           <List.Item
             actions={[
-              <Button key="run" type="primary" onClick={() => run.mutate(item.id)} loading={run.isPending}>
+              <Button key="run" type="primary" onClick={() => Modal.confirm({
+                title: "确认执行用例集",
+                content: `即将执行「${item.name}」。如包含写操作，可能修改被测环境的数据。`,
+                okText: "确认执行",
+                cancelText: "返回",
+                onOk: () => run.mutateAsync(item.id),
+              })} loading={run.isPending}>
                 执行用例集
               </Button>,
             ]}
@@ -102,9 +118,25 @@ export function SuitePage() {
           {(cases.data ?? []).length === 0 ? <Typography.Text type="secondary">还没有已确认用例。</Typography.Text> : null}
           <Checkbox.Group
             value={caseIds}
-            onChange={(values) => setCaseIds(values.map(String))}
+            onChange={(values) => {
+              const selected = values.map(String);
+              setCaseIds((current) => [
+                ...current.filter((id) => selected.includes(id)),
+                ...selected.filter((id) => !current.includes(id)),
+              ]);
+            }}
             options={(cases.data ?? []).map((item) => ({ value: item.caseId, label: `${item.method} ${item.name}` }))}
           />
+          {caseIds.map((id, index) => {
+            const item = cases.data?.find((testCase) => testCase.caseId === id);
+            return (
+              <Space key={id} wrap>
+                <Typography.Text>{index + 1}. {item?.name ?? id}</Typography.Text>
+                <Button size="small" disabled={index === 0} onClick={() => moveCase(index, -1)}>上移</Button>
+                <Button size="small" disabled={index === caseIds.length - 1} onClick={() => moveCase(index, 1)}>下移</Button>
+              </Space>
+            );
+          })}
         </Space>
       </Modal>
     </div>

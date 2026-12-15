@@ -24,7 +24,6 @@ from app.models.testing import (
 )
 from app.models.user import User
 from app.modules.ai.demo_contract import DEMO_CONTRACT
-from app.modules.ai.mock_provider import MockGenerationProvider
 from app.modules.audit.service import write_audit
 from app.modules.projects.service import get_owned_project
 
@@ -123,7 +122,9 @@ def list_endpoints(db: Session, user: User, project_id: uuid.UUID) -> list[ApiEn
     )
 
 
-def create_generation_task(db: Session, user: User, project_id: uuid.UUID, ip: str | None) -> GenerationTask:
+def create_generation_task(
+    db: Session, user: User, project_id: uuid.UUID, ip: str | None, *, detection_guidance: str | None = None
+) -> GenerationTask:
     project = get_owned_project(db, user, project_id)
     endpoints = list(
         db.scalars(
@@ -132,14 +133,17 @@ def create_generation_task(db: Session, user: User, project_id: uuid.UUID, ip: s
     )
     if not endpoints:
         raise AppError(422, "VALIDATION_ERROR", "项目还没有接口契约，无法生成用例")
-    from app.modules.ai.llm_provider import intended_generation
+    from app.modules.ai.llm_provider import provider_from_settings, redact_secrets
 
-    provider_name, model_name = intended_generation()
+    provider = provider_from_settings(db)
+    provider_name, model_name = provider.name, getattr(provider, "model", None)
+    guidance = redact_secrets(detection_guidance or "").strip() or None
     task = GenerationTask(
         project_id=project.id,
         status="queued",
         provider=provider_name,
         model_name=model_name,
+        detection_guidance=guidance,
         created_by=user.id,
         created_at=datetime.now(timezone.utc),
     )
@@ -167,6 +171,7 @@ def generation_payload(db: Session, task: GenerationTask) -> dict[str, object]:
         "status": task.status,
         "provider": task.provider,
         "model": task.model_name,
+        "hasDetectionGuidance": bool(task.detection_guidance),
         "targetCount": len(targets),
         "succeededCount": sum(1 for item in targets if item.status == "succeeded"),
         "failedCount": sum(1 for item in targets if item.status == "failed"),
@@ -244,6 +249,7 @@ def version_payload(db: Session, version: TestCaseVersion) -> dict[str, object]:
         "body": version.body,
         "timeout": version.timeout_seconds,
         "assertions": version.assertions,
+        "dependencies": list(version.dependencies or []),
         # US-07.2：pytest 草稿随版本返回，前端/审核页可据此展示门禁依据；
         # 为 null 表示该用例还没有 pytest 草稿（存量 HTTP 用例）。
         "pytestCode": version.pytest_code,
@@ -367,7 +373,8 @@ def _enforce_pytest_baseline(
     )
     if decision["allowed"]:
         return
-    db.commit()
+    if not db.in_nested_transaction():
+        db.commit()
     raise AppError(
         422,
         "VALIDATION_ERROR",
@@ -558,6 +565,17 @@ def edit_version(
     """
     current = get_version_for_user(db, user, version_id)
     _require_latest(db, current)
+    if current.method == "PYTEST" and (method is not None or body is not None or relative_path is not None):
+        raise AppError(422, "INVALID_SOURCE_CASE", "源码测试所属快照和路径不可修改")
+    if dependencies is not None:
+        case = db.get(TestCase, current.case_id)
+        if str(current.case_id) in dependencies or len(set(dependencies)) != len(dependencies):
+            raise AppError(422, "DEPENDENCY_INVALID", "前置用例不能重复或指向自身")
+        valid = set(db.scalars(select(TestCase.id).where(
+            TestCase.project_id == case.project_id, TestCase.id.in_(dependencies)
+        )))
+        if {str(item) for item in valid} != set(dependencies):
+            raise AppError(422, "DEPENDENCY_INVALID", "前置用例必须属于同一项目")
     # 组装编辑后的完整取值：未提供的字段沿用当前版本，dict/list 复制一份避免共享引用。
     proposed: dict[str, Any] = {
         "name": name.strip() if name is not None else current.name,
@@ -686,7 +704,7 @@ def edit_version(
 def executable_versions(db: Session, project_id: uuid.UUID) -> list[TestCaseVersion]:
     chosen: list[TestCaseVersion] = []
     for version in latest_versions(db, project_id):
-        if version.review_status == "confirmed" and version.enabled and version.assertions:
+        if version.method != "PYTEST" and version.review_status == "confirmed" and version.enabled and version.assertions:
             chosen.append(version)
     return chosen
 
@@ -769,6 +787,9 @@ def _create_run_body(
         "model": model_name,
         "suiteId": str(suite_id) if suite_id else None,
     }
+    guidance = _run_detection_guidance(db, project.id, ordered)
+    if guidance:
+        snapshot["detectionGuidance"] = guidance
     # US-08.3：覆盖率地址随任务冻结进快照，执行时不再读配置，保证可复现。
     # 空串按"未配置"处理，最终落 None。
     from app.core.config import get_settings as _get_settings
@@ -799,6 +820,32 @@ def _create_run_body(
         ip=ip,
     )
     return run
+
+
+def _run_detection_guidance(
+    db: Session, project_id: uuid.UUID, versions: list[TestCaseVersion],
+) -> list[dict[str, Any]]:
+    case_tasks = {
+        case_id: (task_id, guidance)
+        for case_id, task_id, guidance in db.execute(
+            select(TestCase.id, GenerationTask.id, GenerationTask.detection_guidance)
+            .join(GenerationTask, TestCase.generation_task_id == GenerationTask.id)
+            .where(
+                TestCase.id.in_({version.case_id for version in versions}),
+                GenerationTask.project_id == project_id,
+                GenerationTask.provider == "llm",
+                GenerationTask.detection_guidance.is_not(None),
+            )
+        )
+    }
+    groups: dict[uuid.UUID, dict[str, Any]] = {}
+    for version in versions:
+        if version.case_id not in case_tasks:
+            continue
+        task_id, guidance = case_tasks[version.case_id]
+        group = groups.setdefault(task_id, {"generationTaskId": str(task_id), "guidance": guidance, "caseVersionIds": []})
+        group["caseVersionIds"].append(str(version.id))
+    return list(groups.values())
 
 
 def assert_base_url_allowed(base_url: str) -> None:
@@ -866,6 +913,7 @@ def run_payload(db: Session, run: TestRun, *, project_name: str | None = None) -
 
 def cancel_run(db: Session, user: User, run_id: uuid.UUID, ip: str | None) -> TestRun:
     run = get_run(db, user, run_id)
+    db.refresh(run, with_for_update=True)
     if run.status in {"succeeded", "failed", "aborted", "cancelled"}:
         raise AppError(409, "CONFLICT", "任务已结束，不能取消")
     if run.status == "queued":
@@ -895,6 +943,7 @@ def report_payload(report: DataReport) -> dict[str, object]:
         "aiStatus": report.ai_status,
         "aiMessage": report.ai_message,
         "createdAt": report.created_at.isoformat(),
+        "evidenceExpiresAt": report.payload.get("evidenceExpiresAt"),
         "data": report.payload,
     }
 
@@ -908,6 +957,58 @@ def list_reports(db: Session, user: User, project_id: uuid.UUID) -> list[dict[st
         db.scalars(select(DataReport).where(DataReport.run_id.in_(runs)).order_by(DataReport.created_at.desc())).all()
     )
     return [report_payload(item) for item in reports]
+
+
+def _model_report(db: Session, payload: dict[str, Any]) -> tuple[str, str, str | None]:
+    from app.modules.ai.llm_provider import apply_triage
+    from app.modules.system_settings.service import report_model_settings
+
+    settings = report_model_settings(db)
+    key = settings.llm_api_key.strip()
+    if not key:
+        raise AppError(422, "MODEL_NOT_CONFIGURED", "请在当前实例的系统配置中填写模型 API 密钥")
+    status, message = apply_triage(payload, base_url=settings.llm_base_url, model=settings.llm_model, api_key=key)
+    return status, message, settings.llm_model
+
+
+def regenerate_report_analysis(db: Session, user: User, run_id: uuid.UUID) -> DataReport:
+    run = get_run(db, user, run_id)
+    report = db.scalar(select(DataReport).where(DataReport.run_id == run.id).with_for_update())
+    if report is None:
+        raise AppError(404, "NOT_FOUND", "报告尚未生成")
+    _apply_report_analysis(db, report)
+    return report
+
+
+def _apply_report_analysis(db: Session, report: DataReport) -> None:
+    status, message, model = _model_report(db, report.payload)
+    # A transient retry failure should not discard an already completed analysis.
+    if status == "failed" and report.ai_status == "succeeded":
+        raise AppError(502, "REPORT_MODEL_FAILED", message)
+    report.ai_status = status
+    report.ai_message = message
+    report.payload = {**report.payload, "aiModel": model}
+    db.flush()
+
+
+def process_next_report_analysis(db: Session) -> bool:
+    report = db.scalar(
+        select(DataReport)
+        .where(DataReport.ai_status == "pending")
+        .order_by(DataReport.created_at, DataReport.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if report is None:
+        return False
+    try:
+        _apply_report_analysis(db, report)
+    except AppError as error:
+        if error.code != "MODEL_NOT_CONFIGURED":
+            raise
+        report.ai_status = "failed"
+        report.ai_message = error.message
+    return True
 
 
 def _write_report(db: Session, run: TestRun) -> DataReport:
@@ -956,33 +1057,29 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
             for item in results
         ],
     }
-    ai_status = "unavailable"
-    ai_message = AI_MESSAGE
-    from app.core.config import get_settings
+    from app.modules.system_settings.service import report_model_settings
 
-    settings = get_settings()
-    if settings.llm_api_key:
-        from app.modules.ai.llm_provider import apply_triage
-
-        ai_status, ai_message = apply_triage(
-            payload,
-            base_url=settings.llm_base_url,
-            model=settings.llm_model,
-            api_key=settings.llm_api_key,
-        )
+    if report_model_settings(db).llm_api_key.strip():
+        ai_status = "pending"
+        ai_message = "数据报告已生成，模型研判正在排队。"
     else:
-        # 柴诗雨：Mock 研判。无真实模型密钥时，按 7 类内置 bug 规则输出归因，
-        # 状态用 mock 区分于真实模型分析，结论自带来源标注。
         from app.modules.ai.mock_triage import MockTriageProvider
 
         ai_status = "mock"
         ai_message = MockTriageProvider().triage(payload)
+    from app.modules.testing.artifacts import ArtifactStore
+
+    created_at = datetime.now(timezone.utc)
+    store = ArtifactStore()
+    expires_at = created_at + store.retention
+    payload["evidenceExpiresAt"] = expires_at.isoformat()
+    store.archive(db, run.id, payload, expires_at)
     report = DataReport(
         run_id=run.id,
         payload=payload,
         ai_status=ai_status,
         ai_message=ai_message,
-        created_at=datetime.now(timezone.utc),
+        created_at=created_at,
     )
     db.add(report)
     db.flush()
@@ -998,6 +1095,8 @@ def validate_generated_case(case: dict[str, Any], contract: dict[str, Any]) -> N
     method = str(case.get("method") or "")
     if method not in METHODS:
         raise ValueError(f"用例「{name}」: 无效请求方法 {method!r}")
+    if contract.get("method") and method != str(contract["method"]).upper():
+        raise ValueError(f"用例「{name}」: 请求方法 {method!r} 与契约不一致")
     assertions = case.get("assertions")
     if not isinstance(assertions, list) or not assertions:
         raise ValueError(f"用例「{name}」: 无断言用例")
@@ -1036,11 +1135,11 @@ def partition_generated_cases(
     return accepted, errors
 
 
-def process_generation_task(db: Session, task_id: uuid.UUID, provider: MockGenerationProvider | None = None) -> None:
-    if provider is None:
-        from app.modules.ai.llm_provider import provider_from_settings
+def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = None) -> None:
+    from app.modules.ai.llm_provider import LLMGenerationProvider, provider_from_settings
 
-        provider = provider_from_settings()
+    if provider is None:
+        provider = provider_from_settings(db)
     task = db.get(GenerationTask, task_id)
     if task is None:
         return
@@ -1069,12 +1168,15 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: MockGener
             target.attempts += 1
             db.commit()
             try:
-                drafted = provider.generate(project_name=project.name, contract=endpoint.contract)
+                generation_options = {}
+                if isinstance(provider, LLMGenerationProvider) and task.detection_guidance:
+                    generation_options["detection_guidance"] = task.detection_guidance
+                drafted = provider.generate(project_name=project.name, contract=endpoint.contract, **generation_options)
                 accepted, errors = partition_generated_cases(list(drafted or []), endpoint.contract)
                 if not accepted:
                     raise ValueError("；".join(errors) if errors else "生成结果为空")
                 for item in accepted:
-                    _store_draft(db, project, endpoint, item, task.created_by)
+                    _store_draft(db, project, endpoint, item, task)
                 current = db.get(GenerationTarget, target_id)
                 if current is None:
                     raise ValueError("生成目标丢失")
@@ -1111,8 +1213,11 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: MockGener
     db.commit()
 
 
-def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dict[str, Any], user_id: uuid.UUID) -> None:
-    case = TestCase(project_id=project.id, endpoint_id=endpoint.id, created_at=datetime.now(timezone.utc))
+def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dict[str, Any], task: GenerationTask) -> None:
+    case = TestCase(
+        project_id=project.id, endpoint_id=endpoint.id, generation_task_id=task.id,
+        created_at=datetime.now(timezone.utc),
+    )
     db.add(case)
     db.flush()
     db.add(
@@ -1135,7 +1240,7 @@ def _store_draft(db: Session, project: Project, endpoint: ApiEndpoint, item: dic
             review_status="draft",
             enabled=True,
             origin=str(item.get("origin") or "mock"),
-            created_by=user_id,
+            created_by=task.created_by,
             created_at=datetime.now(timezone.utc),
         )
     )

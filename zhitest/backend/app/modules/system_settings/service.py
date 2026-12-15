@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.models.system_setting import SystemSetting
 from app.modules.system_settings.registry import (
     BY_KEY,
@@ -28,6 +28,14 @@ from app.modules.system_settings.registry import (
 logger = logging.getLogger("zhitest.settings")
 
 KEEP_SECRET = "__KEEP__"
+
+
+def report_model_settings(db: Session) -> Settings:
+    """Read the committed model settings used by the separate report worker."""
+    fields = {"llm.baseUrl": "llm_base_url", "llm.model": "llm_model", "llm.apiKey": "llm_api_key"}
+    rows = db.scalars(select(SystemSetting).where(SystemSetting.key.in_(fields)))
+    values = {fields[row.key]: row.value for row in rows if isinstance(row.value, str) and row.value.strip()}
+    return Settings().model_copy(update=values)
 
 
 def _default_value(field: str) -> Any:

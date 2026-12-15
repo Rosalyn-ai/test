@@ -52,6 +52,7 @@ def prepare_run(
     coverage_endpoint: str | None = None,
 ) -> TestRun:
     project = get_owned_project(db, user, project_id)
+    db.refresh(project, with_for_update=True)
     _reject_archived(project)
     _reject_readonly(db, user, project)
     chosen = versions if versions is not None else executable_versions(db, project.id)
@@ -263,7 +264,7 @@ def suite_versions(db: Session, suite: Suite) -> list[TestCaseVersion]:
             .order_by(TestCaseVersion.version_number.desc())
             .limit(1)
         )
-        if version is None or version.review_status != "confirmed" or not version.assertions:
+        if version is None or version.method == "PYTEST" or version.review_status != "confirmed" or not version.assertions:
             raise AppError(422, "VALIDATION_ERROR", "用例集包含未确认或空断言用例")
         versions.append(version)
     return versions
@@ -445,19 +446,57 @@ def batch_review(
     reason: str | None,
     ip: str | None,
 ) -> int:
-    from app.modules.testing.service import approve_version, reject_version
+    from app.modules.testing.service import approve_version, reject_version, submit_review
 
     get_owned_project(db, user, project_id)
-    count = 0
-    for version_id in version_ids:
-        if action == "approve":
-            approve_version(db, user, version_id, ip)
-        elif action == "reject":
-            reject_version(db, user, version_id, reason or "", ip)
-        else:
-            raise AppError(422, "VALIDATION_ERROR", "批量操作只支持通过或驳回")
-        count += 1
-    return count
+    if action not in {"submit_and_approve", "approve", "reject"} or not version_ids:
+        raise AppError(422, "VALIDATION_ERROR", "请选择用例和有效的批量审核操作")
+
+    versions = {
+        version.id: version
+        for version in db.scalars(
+            select(TestCaseVersion)
+            .join(TestCase, TestCaseVersion.case_id == TestCase.id)
+            .where(TestCase.project_id == project_id, TestCaseVersion.id.in_(version_ids))
+            .order_by(TestCaseVersion.id)
+            .with_for_update(of=TestCaseVersion)
+        )
+    }
+    if versions.keys() != set(version_ids):
+        raise AppError(404, "NOT_FOUND", "部分用例不存在或不属于当前项目")
+
+    try:
+        with db.begin_nested():
+            for version_id in dict.fromkeys(version_ids):
+                version = versions[version_id]
+                name = version.name
+                if action == "submit_and_approve":
+                    if version.review_status != "draft":
+                        raise AppError(409, "CONFLICT", "只有草稿用例可以提交并通过")
+                    submit_review(db, user, version_id, ip)
+                if action == "reject":
+                    reject_version(db, user, version_id, reason or "", ip)
+                else:
+                    approve_version(db, user, version_id, ip)
+    except AppError as error:
+        details = error.details if isinstance(error.details, dict) else {}
+        if "decision" in details and "stage" in details:
+            write_audit(
+                db,
+                action="pytest.baseline_check",
+                actor_id=user.id,
+                resource_type="pytest_draft",
+                detail={key: details[key] for key in ("decision", "codes", "stage")},
+                ip=ip,
+            )
+            db.commit()
+        raise AppError(
+            error.status_code,
+            error.code,
+            f"「{name}」：{error.message}。本批次未更新用例。",
+            {**details, "versionId": str(version_id)},
+        ) from error
+    return len(versions)
 
 
 def list_notifications(db: Session, user: User) -> list[Notification]:

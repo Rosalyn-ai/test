@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
@@ -101,6 +103,9 @@ def test_generation_review_edit_and_reject(client: TestClient, db_session: Sessi
     assert rejected.json()["data"]["events"][-1]["reason"] == "断言依据不足"
 
     second = items[1]
+    unchanged = client.post(f"/api/v1/case-versions/{second['id']}/edit", json={"name": second["name"]})
+    assert unchanged.status_code == 200
+    assert unchanged.json()["data"]["id"] == second["id"]
     # US-03.2：只改名称属非可执行内容，原地更新，不产生新版本、审核状态不变。
     edited = client.post(f"/api/v1/case-versions/{second['id']}/edit", json={"name": "已修改的用例"})
     assert edited.status_code == 200
@@ -182,7 +187,73 @@ def test_write_confirmation_cancel_and_report(client: TestClient, db_session: Se
     assert again.status_code == 409
 
 
-def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient, db_session: Session) -> None:
+@pytest.mark.parametrize("model_status", ["succeeded", "failed"])
+def test_auto_report_preserves_results_and_uses_run_guidance(
+    client: TestClient, db_session: Session, monkeypatch, model_status: str,
+) -> None:
+    from app.models.system_setting import SystemSetting
+    from app.modules.ai.llm_provider import LLMGenerationProvider
+    from app.modules.testing.service import process_next_report_analysis
+
+    project_id = _project(client, "检测建议追踪")
+    assert client.post(f"/api/v1/projects/{project_id}/contract/demo").status_code == 200
+    guidance = "验证列表接口的状态码和返回结构"
+    generation = client.post(f"/api/v1/projects/{project_id}/generation-tasks", json={"detectionGuidance": guidance})
+    task_id = generation.json()["data"]["id"]
+
+    def model_drafts(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(json.loads(request.content)["messages"][1]["content"])
+        contract = prompt["contract"]
+        case = {
+            "name": "功能测试", "method": contract["method"], "relativePath": contract["path"],
+            "pathParams": {"id": "p-1"}, "assertions": [{"type": "statusCode", "expected": 200}],
+        }
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [case]})}}]})
+
+    provider = LLMGenerationProvider(
+        base_url="https://model.invalid", model="test-model", api_key="test-key", transport=httpx.MockTransport(model_drafts),
+    )
+    process_generation_task(db_session, uuid.UUID(task_id), provider=provider)
+    cases = client.get(f"/api/v1/projects/{project_id}/cases").json()["data"]["items"]
+    selected = [item["id"] for item in cases if item["method"] == "GET"]
+    assert len(selected) == 2
+    approved = client.post(
+        f"/api/v1/projects/{project_id}/reviews/batch",
+        json={"action": "submit_and_approve", "versionIds": selected},
+    )
+    assert approved.status_code == 200
+    queued = client.post(f"/api/v1/projects/{project_id}/runs", json={"confirmWrites": False})
+    assert queued.status_code == 202, queued.text
+    run_id = queued.json()["data"]["id"]
+    run = db_session.get(testing_models.TestRun, uuid.UUID(run_id))
+    run.status = "running"
+    db_session.merge(SystemSetting(key="llm.apiKey", value="test-key"))
+    db_session.commit()
+    execute_run(db_session, run.id, transport=lambda request: (404, "{}", None, None))
+    report_url = f"/api/v1/runs/{run_id}/report"
+    pending = client.get(report_url).json()["data"]
+    assert pending["aiStatus"] == "pending"
+    assert pending["data"]["assertionFailedCount"] == 2
+    frozen = pending["data"]["snapshot"]["detectionGuidance"][0]
+    assert frozen["guidance"] == guidance
+    assert frozen["generationTaskId"] == task_id
+    assert set(frozen["caseVersionIds"]) == set(selected)
+
+    def analyze(payload, **kwargs):
+        assert payload["snapshot"]["detectionGuidance"] == [frozen]
+        assert payload["assertionFailedCount"] == 2
+        return model_status, "自动研判结果"
+
+    monkeypatch.setattr("app.modules.ai.llm_provider.apply_triage", analyze)
+    assert process_next_report_analysis(db_session)
+    db_session.commit()
+    assert not process_next_report_analysis(db_session)
+    finished = client.get(report_url).json()["data"]
+    assert finished["aiStatus"] == model_status
+    assert finished["data"]["results"] == pending["data"]["results"]
+
+
+def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient, db_session: Session, monkeypatch) -> None:
     PRODUCTS.clear()
     PRODUCTS["p-1"] = {"id": "p-1", "name": "演示水杯", "price": "12.5"}
     config = uvicorn.Config(sut_app, host="127.0.0.1", port=8765, log_level="warning")
@@ -222,6 +293,50 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         body = client.get(f"/api/v1/runs/{run_id}/report")
         assert body.status_code == 200
         assert body.json()["data"]["data"]["passRate"] is not None
+        from app.models.system_setting import SystemSetting
+
+        db_session.merge(SystemSetting(key="llm.apiKey", value="test-only-key"))
+        db_session.merge(SystemSetting(key="llm.model", value="report-test-model"))
+        db_session.commit()
+
+        def model_analysis(payload, *, base_url, model, api_key):
+            assert payload["runId"] == str(run_id)
+            assert model == "report-test-model"
+            assert api_key == "test-only-key"
+            return "succeeded", "执行结论\n失败归因\n修复优先级\n复测方案"
+
+        monkeypatch.setattr("app.modules.ai.llm_provider.apply_triage", model_analysis)
+        analysis = client.post(f"/api/v1/runs/{run_id}/report/analysis")
+        assert analysis.status_code == 200, analysis.text
+        assert analysis.json()["data"]["aiStatus"] == "succeeded"
+        assert analysis.json()["data"]["data"]["aiModel"] == "report-test-model"
+        for export_format, media_type, signature in (
+            ("pdf", "application/pdf", b"%PDF-"),
+            ("png", "image/png", b"\x89PNG\r\n\x1a\n"),
+        ):
+            exported = client.get(f"/api/v1/runs/{run_id}/report/export", params={"format": export_format})
+            assert exported.status_code == 200, exported.text[:200]
+            assert exported.headers["content-type"] == media_type
+            assert exported.headers["content-disposition"].endswith(f'.{export_format}"')
+            assert exported.content.startswith(signature)
+        from datetime import datetime
+
+        from app.modules.testing.artifacts import ArtifactStore
+
+        evidence_url = f"/api/v1/runs/{run_id}/evidence"
+        evidence = client.get(evidence_url)
+        assert evidence.status_code == 200
+        assert evidence.json()["results"]
+        deadline = datetime.fromisoformat(evidence.json()["evidenceExpiresAt"])
+        store = ArtifactStore()
+        assert store.cleanup(db_session, deadline) == 1
+        assert store.cleanup(db_session, deadline) == 0
+        db_session.commit()
+        monkeypatch.setattr("app.modules.testing.artifacts.utcnow", lambda: deadline)
+        assert client.get(evidence_url).status_code == 410
+        summary = client.get(f"/api/v1/runs/{run_id}/report").json()["data"]["data"]
+        assert summary["passRate"] is not None
+        assert all(item["request"] == {} and item["responseBody"] is None for item in summary["results"])
         remote = client.post(
             "/api/v1/projects",
             json={"name": "外网项目", "description": "", "baseUrl": "https://example.com", "envLabel": "测试"},

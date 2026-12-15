@@ -1,14 +1,19 @@
-import { useQuery } from "@tanstack/react-query";
-import { Alert, Button, Card, Descriptions, List, Space, Tag, Typography } from "antd";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Alert, Button, Card, Collapse, Descriptions, List, Space, Tag, Typography } from "antd";
 import { useState } from "react";
 import { DownloadOutlined, FilePdfOutlined, FileImageOutlined, LinkOutlined, CopyOutlined } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { errorText } from "../api/client";
-import { createReportShare, downloadReport, getReport, listReports } from "../api/resources";
+import { createReportShare, downloadReport, getReport, listReports, regenerateReportAnalysis } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { RUN_LABEL, formatTime } from "../utils/format";
 
 export function ReportPage() {
+  const queryClient = useQueryClient();
+  const analysis = useMutation({
+    mutationFn: regenerateReportAnalysis,
+    onSuccess: ({ data }) => queryClient.setQueryData(["report", data.runId], data),
+  });
   const projectId = useUiStore((state) => state.selectedProjectId);
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -28,6 +33,7 @@ export function ReportPage() {
     queryKey: ["report", activeId],
     queryFn: async () => (await getReport(activeId ?? "")).data,
     enabled: Boolean(activeId),
+    refetchInterval: ({ state }) => state.data?.aiStatus === "pending" ? 2000 : false,
   });
 
   if (!projectId) {
@@ -35,6 +41,9 @@ export function ReportPage() {
   }
 
   const data = report.data?.data;
+  const analysisPending = report.data?.aiStatus === "pending";
+  const evidenceExpiresAt = report.data?.evidenceExpiresAt;
+  const evidenceExpired = evidenceExpiresAt ? Date.parse(evidenceExpiresAt) <= Date.now() : false;
   return (
     <div className="page-stack">
       <Typography.Title level={3} style={{ margin: 0 }}>
@@ -108,6 +117,13 @@ export function ReportPage() {
             >
               生成只读链接
             </Button>
+            {evidenceExpiresAt && (evidenceExpired ? (
+              <Tag>测试证据已到期</Tag>
+            ) : (
+              <Button icon={<DownloadOutlined />} href={`/api/v1/runs/${activeId}/evidence`}>
+                下载测试证据
+              </Button>
+            ))}
           </Space>
           {shareUrl ? (
             <Alert
@@ -135,11 +151,23 @@ export function ReportPage() {
           ) : shareNotice ? (
             <Alert type="info" showIcon style={{ marginTop: 8 }} message={shareNotice} />
           ) : null}
+          <Button disabled={analysisPending} loading={analysis.isPending} onClick={() => {
+            setExportError(null);
+            analysis.mutate(activeId, { onError: (error) => setExportError(errorText(error)) });
+          }}>{report.data?.aiStatus === "failed" ? "重试模型研判" : "用大模型生成研判"}</Button>
           <Alert
-            type={report.data?.aiStatus === "succeeded" ? "success" : report.data?.aiStatus === "mock" ? "info" : "warning"}
+            type={report.data?.aiStatus === "succeeded" ? "success" : analysisPending || report.data?.aiStatus === "mock" ? "info" : "warning"}
             showIcon
-            message={report.data?.aiMessage}
+            message={analysisPending ? "正在生成模型研判" : data.aiModel ? `研判模型 ${data.aiModel}` : "测试研判"}
+            description={<div style={{ whiteSpace: "pre-wrap" }}>{report.data?.aiMessage}</div>}
           />
+          {data.snapshot.detectionGuidance?.length ? (
+            <Collapse items={data.snapshot.detectionGuidance.map((group) => ({
+              key: group.generationTaskId,
+              label: `检测建议 · 生成任务 ${group.generationTaskId.slice(0, 8)} · ${group.caseVersionIds.length} 条关联用例`,
+              children: <div style={{ whiteSpace: "pre-wrap" }}>{group.guidance}</div>,
+            }))} />
+          ) : null}
           <Card>
             <Descriptions column={{ xs: 1, md: 3 }}>
               <Descriptions.Item label="任务状态">{RUN_LABEL[data.status] ?? data.status}</Descriptions.Item>
@@ -179,6 +207,19 @@ export function ReportPage() {
               </div>
             </Card>
           ) : null}
+          <Card title="行覆盖率" size="small">
+            {data.coverage && (data.coverage.status === "collected" || data.coverage.status === "available") ? (
+              <>
+                <Typography.Text>
+                  {data.coverage.lineCoverage == null ? "无可统计的代码行" : `${data.coverage.lineCoverage}%`}
+                  {data.coverage.totalLines ? `（${data.coverage.coveredLines ?? 0} / ${data.coverage.totalLines} 行）` : ""}
+                </Typography.Text>
+                <List size="small" pagination={{ pageSize: 8 }} dataSource={data.coverage.files ?? []}
+                  locale={{ emptyText: "暂无文件明细" }}
+                  renderItem={(file) => <List.Item>{file.path} · {file.coveredLines}/{file.totalLines} 行</List.Item>} />
+              </>
+            ) : <Alert type="info" showIcon message={data.coverage?.message ?? "未采集行覆盖率"} />}
+          </Card>
           <List
             header="原始结果"
             dataSource={data.results}

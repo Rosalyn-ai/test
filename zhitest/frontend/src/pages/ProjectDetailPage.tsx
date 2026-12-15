@@ -3,6 +3,7 @@ import { Alert, Button, Card, Checkbox, Descriptions, Input, Space, Statistic, T
 import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { errorText } from "../api/client";
+import { SourceSnapshotCard } from "../components/SourceSnapshotCard";
 import {
   checkTarget,
   confirmOpenApi,
@@ -17,11 +18,32 @@ import {
   loadDemoContract,
   previewOpenApi,
   previewOpenApiUrl,
+  type DetectionAnalysis,
   type GithubDetection,
   type SiteDetection,
 } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { RUN_LABEL, formatTime } from "../utils/format";
+
+function DetectionAnalysisAlert({ analysis, onGenerate, generating }: {
+  analysis?: DetectionAnalysis;
+  onGenerate?: (guidance: string) => void;
+  generating: boolean;
+}) {
+  if (!analysis) return null;
+  const succeeded = analysis.status === "succeeded";
+  return (
+    <Alert
+      type={succeeded ? "info" : "warning"}
+      showIcon
+      message={succeeded ? `模型研判 · ${analysis.model}` : "模型研判暂不可用"}
+      description={<span style={{ whiteSpace: "pre-wrap" }}>{analysis.message}</span>}
+      action={succeeded && onGenerate ? (
+        <Button loading={generating} onClick={() => onGenerate(analysis.message)}>按检测建议生成草稿</Button>
+      ) : undefined}
+    />
+  );
+}
 
 function formatOpenApiPreview(data: Awaited<ReturnType<typeof previewOpenApi>>["data"]) {
   const lines = data.endpoints.map(({ method, path }) => `${method} ${path}`);
@@ -44,6 +66,10 @@ function formatOpenApiPreview(data: Awaited<ReturnType<typeof previewOpenApi>>["
 
 export function ProjectDetailPage() {
   const { projectId = "" } = useParams();
+  return <ProjectDetail key={projectId} projectId={projectId} />;
+}
+
+function ProjectDetail({ projectId }: { projectId: string }) {
   const navigate = useNavigate();
   const setSelectedProjectId = useUiStore((state) => state.setSelectedProjectId);
   const queryClient = useQueryClient();
@@ -90,7 +116,7 @@ export function ProjectDetailPage() {
     onError: (error: unknown) => setActionError(errorText(error)),
   });
   const generate = useMutation({
-    mutationFn: () => createGeneration(projectId),
+    mutationFn: (guidance?: string) => createGeneration(projectId, guidance),
     onSuccess: (envelope) => {
       setActionError(null);
       setTaskId(envelope.data.id);
@@ -137,7 +163,7 @@ export function ProjectDetailPage() {
         <Button onClick={() => loadContract.mutate()} loading={loadContract.isPending}>
           载入演示契约
         </Button>
-        <Button type="primary" onClick={() => generate.mutate()} loading={generate.isPending}>
+        <Button type="primary" onClick={() => generate.mutate(undefined)} loading={generate.isPending}>
           生成测试草稿
         </Button>
         <Button onClick={() => navigate("/reviews")}>去审核</Button>
@@ -240,7 +266,11 @@ export function ProjectDetailPage() {
           <Input
             style={{ width: 380 }}
             value={githubUrl}
-            onChange={(event) => setGithubUrl(event.target.value)}
+            disabled={githubBusy}
+            onChange={(event) => {
+              setGithubUrl(event.target.value);
+              setGithubResult(null);
+            }}
             placeholder="https://github.com/owner/repo"
           />
           <Button
@@ -274,6 +304,11 @@ export function ProjectDetailPage() {
                   : `框架指纹：${githubResult.frameworks.join("、")}`
               }
             />
+            <DetectionAnalysisAlert
+              analysis={githubResult.analysis}
+              onGenerate={endpoints.data?.length ? (guidance) => generate.mutate(guidance) : undefined}
+              generating={generate.isPending}
+            />
             {githubResult.specCandidates.length === 0 ? (
               <Alert
                 type="warning"
@@ -291,7 +326,7 @@ export function ProjectDetailPage() {
                       <Button
                         onClick={async () => {
                           try {
-                            const result = await importGithubSpec(projectId, githubUrl, candidate.path, false);
+                            const result = await importGithubSpec(projectId, githubResult.url, candidate.path, false);
                             setActionError(null);
                             setPreviewText(`已导入 ${result.data.saved} 个接口`);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
@@ -307,7 +342,8 @@ export function ProjectDetailPage() {
                         type="primary"
                         onClick={async () => {
                           try {
-                            const result = await importGithubSpec(projectId, githubUrl, candidate.path, true);
+                            const guidance = githubResult.analysis?.status === "succeeded" ? githubResult.analysis.message : undefined;
+                            const result = await importGithubSpec(projectId, githubResult.url, candidate.path, true, guidance);
                             setActionError(null);
                             setPreviewText(`已导入 ${result.data.saved} 个接口，用例生成任务已入队`);
                             await queryClient.invalidateQueries({ queryKey: ["endpoints", projectId] });
@@ -335,7 +371,11 @@ export function ProjectDetailPage() {
           <Input
             style={{ width: 380 }}
             value={siteUrl}
-            onChange={(event) => setSiteUrl(event.target.value)}
+            disabled={siteBusy}
+            onChange={(event) => {
+              setSiteUrl(event.target.value);
+              setSiteResult(null);
+            }}
             placeholder="https://example.com"
           />
           <Button
@@ -387,6 +427,11 @@ export function ProjectDetailPage() {
                 </Descriptions.Item>
               </Descriptions>
             </Card>
+            <DetectionAnalysisAlert
+              analysis={siteResult.analysis}
+              onGenerate={endpoints.data?.length ? (guidance) => generate.mutate(guidance) : undefined}
+              generating={generate.isPending}
+            />
             {siteResult.specCandidates.filter((item) => item.parseOk).length === 0 ? (
               <Alert
                 type="warning"
@@ -404,7 +449,7 @@ export function ProjectDetailPage() {
                       <Button
                         onClick={async () => {
                           try {
-                            const result = await importSiteSpec(projectId, siteUrl, candidate.path, false, updateBaseUrl);
+                            const result = await importSiteSpec(projectId, siteResult.url, candidate.path, false, updateBaseUrl);
                             setActionError(null);
                             const extra = result.data.baseUrlUpdated ? `；执行目标已更新为 ${result.data.scan.finalUrl}` : "";
                             setPreviewText(`已导入 ${result.data.saved} 个接口，站点扫描摘要已保存${extra}`);
@@ -421,7 +466,8 @@ export function ProjectDetailPage() {
                         type="primary"
                         onClick={async () => {
                           try {
-                            const result = await importSiteSpec(projectId, siteUrl, candidate.path, true, updateBaseUrl);
+                            const guidance = siteResult.analysis?.status === "succeeded" ? siteResult.analysis.message : undefined;
+                            const result = await importSiteSpec(projectId, siteResult.url, candidate.path, true, updateBaseUrl, guidance);
                             setActionError(null);
                             const extra = result.data.baseUrlUpdated ? `；执行目标已更新为 ${result.data.scan.finalUrl}` : "";
                             setPreviewText(`已导入 ${result.data.saved} 个接口，用例生成任务已入队，站点扫描摘要已保存${extra}`);
@@ -456,8 +502,12 @@ export function ProjectDetailPage() {
           type={generation.data.status === "failed" ? "error" : "info"}
           showIcon
           message={`生成任务 ${generation.data.status}（${generation.data.model ? `${generation.data.provider} / ${generation.data.model}` : generation.data.provider}）成功 ${generation.data.succeededCount} / 失败 ${generation.data.failedCount}`}
+          description={generation.data.hasDetectionGuidance
+            ? generation.data.provider === "llm" ? "此任务已附带检测建议。" : "当前使用 Mock Provider，检测建议未发送给模型。"
+            : undefined}
         />
       ) : null}
+      <SourceSnapshotCard key={projectId} projectId={projectId} />
       <Card title="接口">
         {(endpoints.data ?? []).length === 0 ? "尚未载入契约" : null}
         {(endpoints.data ?? []).map((item) => (

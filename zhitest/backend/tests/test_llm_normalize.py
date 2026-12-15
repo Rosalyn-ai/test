@@ -142,9 +142,13 @@ def test_triage_sends_failure_details_not_only_counts() -> None:
         "passedCount": 8,
         "assertionFailedCount": 10,
         "passRateText": "44%",
+        "snapshot": {"detectionGuidance": [{
+            "generationTaskId": "task-1", "guidance": "验证商品列表与详情", "caseVersionIds": ["case-1", "case-2"],
+        }]},
         "results": [
-            {"status": "passed", "name": "列表成功", "assertionResults": []},
+            {"caseVersionId": "case-1", "status": "passed", "name": "列表成功", "assertionResults": []},
             {
+                "caseVersionId": "case-2",
                 "status": "assertion_failed",
                 "name": "价格类型",
                 "method": "GET",
@@ -184,6 +188,9 @@ def test_triage_sends_failure_details_not_only_counts() -> None:
     assert "/api/products/p-1" in user
     assert "sk-should-not-pass" not in user
     assert "sk-***" in user
+    prompt = json.loads(user)
+    assert prompt["detectionGuidance"][0]["resultCounts"] == {"passed": 1, "assertion_failed": 1}
+    assert prompt["failures"][0]["generationTaskId"] == "task-1"
     details = failure_details(report)
     assert details[0]["failedAssertions"][0]["expected"] == "number"
     assert details[0]["failedAssertions"][0]["actual"] == "string"
@@ -211,7 +218,7 @@ def test_triage_text_stops_at_a_sentence_when_truncated() -> None:
         transport=httpx.MockTransport(handler),
     )
     text = provider.triage({"results": [], "passedCount": 0, "assertionFailedCount": 1, "passRateText": "0%"})
-    assert seen["body"]["max_tokens"] == 2048
+    assert seen["body"]["max_tokens"] == 4096
     assert "response_format" not in seen["body"]
     assert text.endswith("（已截断）")
     assert len(text) <= TRIAGE_CHAR_LIMIT
@@ -308,6 +315,45 @@ def test_worker_keeps_valid_cases_and_records_provider(client: TestClient, db_se
     assert {item["origin"] for item in cases} == {"llm"}
     assert all(item["method"] != "TRACE" for item in cases)
     assert all(item["assertions"][0]["type"] == "statusCode" for item in cases)
+
+
+def test_worker_uses_saved_detection_guidance(client: TestClient, db_session: Session) -> None:
+    project_id = _project(client)
+    assert client.post(f"/api/v1/projects/{project_id}/contract/demo").status_code == 200
+    guidance = "优先验证列表查询的响应结构"
+    created = client.post(f"/api/v1/projects/{project_id}/generation-tasks", json={"detectionGuidance": guidance})
+    assert created.status_code == 202, created.text
+    assert created.json()["data"]["hasDetectionGuidance"] is True
+    task_id = uuid.UUID(created.json()["data"]["id"])
+    prompts = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        prompt = json.loads(body["messages"][1]["content"])
+        prompts.append(prompt)
+        contract = prompt["contract"]
+        valid = {
+            "name": "契约功能检查",
+            "method": contract["method"],
+            "relativePath": contract["path"],
+            "assertions": [{"type": "statusCode", "expected": 200}],
+        }
+        different = {**valid, "method": "DELETE" if contract["method"] != "DELETE" else "GET"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [valid, different]})}}]})
+
+    provider = LLMGenerationProvider(
+        base_url="https://model.invalid", model="test-model", api_key="test-key", transport=httpx.MockTransport(reply),
+    )
+    process_generation_task(db_session, task_id, provider=provider)
+
+    task = client.get(f"/api/v1/generation-tasks/{task_id}").json()["data"]
+    assert task["status"] == "succeeded"
+    assert task["provider"] == "llm"
+    assert len(prompts) == task["targetCount"]
+    assert all(prompt["detectionGuidance"] == guidance for prompt in prompts)
+    assert all("请求方法" in target["error"] for target in task["targets"])
+    cases = client.get(f"/api/v1/projects/{project_id}/cases", params={"reviewStatus": "draft"}).json()["data"]["items"]
+    assert len(cases) == len(prompts)
 
 
 def test_all_invalid_cases_fail_the_target_with_case_errors(client: TestClient, db_session: Session) -> None:

@@ -4,10 +4,20 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+
+
+class SourceSnapshot(Base):
+    __tablename__ = "source_snapshots"
+
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    archive: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    unpacked_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class ApiEndpoint(Base):
@@ -33,6 +43,7 @@ class GenerationTask(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     provider: Mapped[str] = mapped_column(String(32), nullable=False, default="mock", server_default="mock")
     model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detection_guidance: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
@@ -57,7 +68,11 @@ class TestCase(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
-    endpoint_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("api_endpoints.id", ondelete="RESTRICT"), nullable=False)
+    endpoint_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey("api_endpoints.id", ondelete="RESTRICT"), nullable=True)
+    generation_task_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("generation_tasks.id", name="fk_test_cases_generation_task", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
@@ -174,6 +189,14 @@ class RunResult(Base):
     assertion_results: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class ArchivedRunEvidence(Base):
+    __tablename__ = "run_evidence_archive"
+
+    run_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("test_runs.id", ondelete="CASCADE"), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
 
 
 class DataReport(Base):

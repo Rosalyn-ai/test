@@ -27,6 +27,13 @@ function Test-Listening($port) {
     [bool](Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
 }
 
+# Backfill report export dependencies in virtual environments created before export was added.
+& $python -c "import importlib.util, sys; sys.exit(any(importlib.util.find_spec(name) is None for name in ('reportlab', 'PIL')))"
+if ($LASTEXITCODE -ne 0) {
+    & $python -m pip install -e $backend
+    if ($LASTEXITCODE -ne 0) { throw 'Backend dependency installation failed.' }
+}
+
 if (-not (Test-Listening 5432)) {
     $postgres = Get-Service 'postgresql-x64-17' -ErrorAction SilentlyContinue
     if (-not $postgres) { throw 'Start the local PostgreSQL service on port 5432 first.' }

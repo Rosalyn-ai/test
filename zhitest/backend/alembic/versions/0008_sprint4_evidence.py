@@ -18,6 +18,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    # The personal branch previously stored its JSON archive under this name.
+    inspector = sa.inspect(op.get_bind())
+    if inspector.has_table("run_artifacts"):
+        columns = {column["name"] for column in inspector.get_columns("run_artifacts")}
+        if columns == {"run_id", "expires_at", "payload"}:
+            op.rename_table("run_artifacts", "run_evidence_archive")
+            op.execute("ALTER TABLE run_evidence_archive RENAME CONSTRAINT run_artifacts_pkey TO run_evidence_archive_pkey")
+            op.execute("ALTER INDEX ix_run_artifacts_expires_at RENAME TO ix_run_evidence_archive_expires_at")
     # US-08.3：执行行覆盖率采集结果
     op.add_column("test_runs", sa.Column("coverage", sa.JSON(), nullable=True))
     # US-06.2：可测目标树缓存

@@ -32,9 +32,16 @@ def _safe(value: Any, default: str = "—") -> str:
 def _summary_rows(payload: dict[str, Any]) -> list[tuple[str, str]]:
     data = payload.get("data") or {}
     snapshot = data.get("snapshot") or {}
+    coverage = data.get("coverage") or {}
+    line_coverage = coverage.get("lineCoverage")
+    coverage_text = (
+        f"{line_coverage}% ({coverage.get('coveredLines', 0)}/{coverage.get('totalLines', 0)})"
+        if line_coverage is not None else "未采集"
+    )
     return [
         ("任务状态", _safe(data.get("status"))),
         ("通过率", _safe(data.get("passRateText"))),
+        ("行覆盖率", coverage_text),
         ("用例总数", str(data.get("totalCount", 0))),
         ("已执行", str(data.get("executedCount", 0))),
         ("通过", str(data.get("passedCount", 0))),
@@ -132,7 +139,8 @@ def render_png(payload: dict[str, Any]) -> bytes:
     """生成 PNG 图片摘要（一页报告卡片），返回字节。"""
     from PIL import Image, ImageDraw, ImageFont
 
-    width, height = 1000, 680
+    result_count = min(12, len((payload.get("data") or {}).get("results") or []))
+    width, height = 1000, 695 + 20 * result_count
     image = Image.new("RGB", (width, height), "#FFFFFF")
     draw = ImageDraw.Draw(image)
 

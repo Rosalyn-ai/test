@@ -283,6 +283,38 @@ def test_draft_persisted_on_submit_and_gates_approve_without_payload(
     assert _status(client, version_id) == "pending_review"
 
 
+def test_batch_draft_approval_rolls_back_on_blocked_pytest(client: TestClient, db_session: Session) -> None:
+    from app.models.testing import TestCaseVersion
+
+    project_id = _project(client)
+    first_id = _draft_version(client, project_id, db_session)
+    cases_url = f"/api/v1/projects/{project_id}/cases"
+    drafts = client.get(cases_url, params={"reviewStatus": "draft"}).json()["data"]["items"]
+    blocked_id = next(item["id"] for item in drafts if item["id"] != first_id)
+    version = db_session.get(TestCaseVersion, uuid.UUID(blocked_id))
+    version.pytest_code = BLOCKING_DRAFT
+    db_session.commit()
+
+    batch_url = f"/api/v1/projects/{project_id}/reviews/batch"
+    body = {"action": "submit_and_approve", "versionIds": [first_id, blocked_id]}
+    blocked = client.post(batch_url, json=body)
+    assert blocked.status_code == 422, blocked.text
+    assert blocked.json()["details"]["versionId"] == blocked_id
+    assert _status(client, first_id) == _status(client, blocked_id) == "draft"
+    assert len(_baseline_audits(db_session, "submit")) == 1
+
+    db_session.refresh(version)
+    version.pytest_code = VALID_DRAFT
+    db_session.commit()
+    approved = client.post(batch_url, json=body)
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["data"]["count"] == 2
+    confirmed = client.get(cases_url, params={"reviewStatus": "confirmed"}).json()["data"]["items"]
+    assert {item["id"] for item in confirmed} == {first_id, blocked_id}
+    for item in confirmed:
+        assert {event["action"] for event in item["events"]} == {"submit", "approve"}
+
+
 def test_edit_replaces_draft_and_new_version_is_gated(client: TestClient, db_session: Session) -> None:
     """修改时替换草稿：新版本继承替换后的草稿，且回到待审核受门禁约束。"""
     project_id = _project(client, "替换草稿")

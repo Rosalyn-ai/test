@@ -46,6 +46,7 @@ export interface GenerationTask {
   status: string;
   provider: string;
   model?: string | null;
+  hasDetectionGuidance?: boolean;
   targetCount: number;
   succeededCount: number;
   failedCount: number;
@@ -61,6 +62,8 @@ export interface Assertion {
 }
 
 export interface CaseVersion {
+  dependencies?: string[];
+  pytestCode?: string | null;
   id: string;
   caseId: string;
   projectId: string | null;
@@ -112,9 +115,11 @@ export interface ReportItem {
   runId: string;
   aiStatus: string;
   aiMessage: string;
+  evidenceExpiresAt?: string | null;
   createdAt: string;
   data: {
     status: string;
+    aiModel?: string | null;
     totalCount: number;
     executedCount: number;
     passedCount: number;
@@ -123,9 +128,51 @@ export interface ReportItem {
     skippedCount: number;
     passRate: number | null;
     passRateText: string;
-    snapshot: { baseUrl?: string; specVersions?: number[]; siteScan?: SiteScanSummary };
+    coverage?: {
+      status: string;
+      message?: string;
+      lineCoverage?: number | null;
+      coveredLines?: number;
+      totalLines?: number;
+      files?: { path: string; lineCoverage: number | null; coveredLines: number; totalLines: number }[];
+    } | null;
+    snapshot: {
+      baseUrl?: string;
+      specVersions?: number[];
+      siteScan?: SiteScanSummary;
+      detectionGuidance?: { generationTaskId: string; guidance: string; caseVersionIds: string[] }[];
+    };
     results: RunItem["results"];
   };
+}
+
+export interface SourceTargetTree {
+  snapshotId?: string;
+  warning?: string | null;
+  targets: { id: string; path: string; qualifiedName: string; language: string; kind: string; line: number }[];
+  parseErrors: { path: string; reason?: string; message?: string }[];
+}
+
+export function uploadSourceSnapshot(projectId: string, file: File) {
+  return unwrap<{ snapshotId: string; fileCount: number; unpackedBytes: number }>(
+    http.post(`/projects/${projectId}/source-snapshots`, file, { headers: { "Content-Type": "application/zip" } }),
+  );
+}
+
+export function analyzeSourceSnapshot(projectId: string, snapshotId: string) {
+  return unwrap<SourceTargetTree>(http.post(`/projects/${projectId}/target-tree`, { snapshotId }));
+}
+
+export function getSourceTargetTree(projectId: string) {
+  return unwrap<SourceTargetTree>(http.get(`/projects/${projectId}/target-tree`));
+}
+
+export function generateSourceCase(projectId: string, targetId: string, args: unknown[], expected: unknown) {
+  return unwrap<CaseVersion>(http.post(`/projects/${projectId}/source-cases`, { targetId, args, expected }));
+}
+
+export function runSourceCase(versionId: string) {
+  return unwrap<{ id: string }>(http.post(`/source-cases/${versionId}/runs`));
 }
 
 export function loadDemoContract(projectId: string) {
@@ -136,8 +183,8 @@ export function listEndpoints(projectId: string) {
   return unwrap<{ items: EndpointItem[] }>(http.get(`/projects/${projectId}/endpoints`));
 }
 
-export function createGeneration(projectId: string) {
-  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`));
+export function createGeneration(projectId: string, detectionGuidance?: string) {
+  return unwrap<GenerationTask>(http.post(`/projects/${projectId}/generation-tasks`, { detectionGuidance }));
 }
 
 export function getGeneration(taskId: string) {
@@ -160,7 +207,7 @@ export function rejectCase(versionId: string, reason: string) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/reject`, { reason }));
 }
 
-export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[] }) {
+export function editCase(versionId: string, body: { name?: string; description?: string; assertions?: Assertion[]; dependencies?: string[]; pytestCode?: string }) {
   return unwrap<CaseVersion>(http.post(`/case-versions/${versionId}/edit`, body));
 }
 
@@ -182,6 +229,10 @@ export function cancelRun(runId: string) {
 
 export function getReport(runId: string) {
   return unwrap<ReportItem>(http.get(`/runs/${runId}/report`));
+}
+
+export function regenerateReportAnalysis(runId: string) {
+  return unwrap<ReportItem>(http.post(`/runs/${runId}/report/analysis`, {}, { timeout: 45000 }));
 }
 
 export function listReports(projectId: string) {
@@ -223,6 +274,12 @@ export interface GithubCandidate {
   openapi?: string;
 }
 
+export interface DetectionAnalysis {
+  status: "succeeded" | "failed" | "not_configured";
+  message: string;
+  model?: string;
+}
+
 export interface GithubDetection {
   url: string;
   repo: { fullName: string; description: string; language: string; defaultBranch: string; htmlUrl: string };
@@ -230,15 +287,16 @@ export interface GithubDetection {
   fileCount: number;
   frameworks: string[];
   specCandidates: GithubCandidate[];
+  analysis?: DetectionAnalysis;
 }
 
 export function detectGithubProject(projectId: string, url: string) {
-  return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }));
+  return unwrap<GithubDetection>(http.post(`/projects/${projectId}/github/detect`, { url }, { timeout: 120000 }));
 }
 
-export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean) {
+export function importGithubSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, detectionGuidance?: string) {
   return unwrap<{ saved: number; disabled: number; generationTaskId?: string }>(
-    http.post(`/projects/${projectId}/github/import`, { url, specPath, autoGenerate }),
+    http.post(`/projects/${projectId}/github/import`, { url, specPath, autoGenerate, detectionGuidance }),
   );
 }
 
@@ -277,6 +335,7 @@ export interface SiteDetection {
   securityHeaders: SiteSecurityHeader[];
   probeResults: SiteProbeResult[];
   specCandidates: SiteCandidate[];
+  analysis?: DetectionAnalysis;
 }
 
 export interface SiteScanSummary {
@@ -291,12 +350,14 @@ export interface SiteScanSummary {
 }
 
 export function detectSite(projectId: string, url: string) {
-  return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 60000 }));
+  return unwrap<SiteDetection>(http.post(`/projects/${projectId}/site/detect`, { url }, { timeout: 120000 }));
 }
 
-export function importSiteSpec(projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean) {
+export function importSiteSpec(
+  projectId: string, url: string, specPath: string, autoGenerate: boolean, updateBaseUrl: boolean, detectionGuidance?: string,
+) {
   return unwrap<{ saved: number; disabled: number; generationTaskId?: string; scan: SiteScanSummary; baseUrlUpdated: boolean }>(
-    http.post(`/projects/${projectId}/site/import`, { url, specPath, autoGenerate, updateBaseUrl }, { timeout: 60000 }),
+    http.post(`/projects/${projectId}/site/import`, { url, specPath, autoGenerate, updateBaseUrl, detectionGuidance }, { timeout: 60000 }),
   );
 }
 
@@ -410,7 +471,7 @@ export function removeMember(projectId: string, memberId: string) {
   return unwrap<{ deleted: boolean }>(http.delete(`/projects/${projectId}/members/${memberId}`));
 }
 
-export function batchReview(projectId: string, action: "approve" | "reject", versionIds: string[], reason?: string) {
+export function batchReview(projectId: string, action: "submit_and_approve" | "approve" | "reject", versionIds: string[], reason?: string) {
   return unwrap<{ count: number }>(http.post(`/projects/${projectId}/reviews/batch`, { action, versionIds, reason }));
 }
 

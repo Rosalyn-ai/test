@@ -215,6 +215,44 @@ def test_site_detect_endpoint(client: TestClient, canned) -> None:
     response = client.post(f"/api/v1/projects/{project_id}/site/detect", json={"url": "http://8.8.8.8/"})
     assert response.status_code == 200, response.text
     assert response.json()["code"] == "SUCCESS"
+    assert response.json()["data"]["analysis"]["status"] == "not_configured"
+
+
+@pytest.mark.parametrize("model_fails", [False, True])
+def test_site_detection_model_keeps_scan_results(client: TestClient, canned, monkeypatch, model_fails: bool) -> None:
+    from types import SimpleNamespace
+
+    from app.modules.ai import detection
+
+    monkeypatch.setattr(
+        detection, "report_model_settings",
+        lambda db: SimpleNamespace(llm_api_key="test-key", llm_base_url="https://model.invalid", llm_model="test-model"),
+    )
+
+    def assess(provider, facts):
+        assert facts == {
+            "source": "site",
+            "executionBaseUrlIsGitHub": False,
+            "specCandidateCount": 0,
+            "parseableContractEndpointCounts": [],
+            "pageStatus": 200,
+            "redirectCount": 0,
+        }
+        if model_fails:
+            raise ValueError("model temporarily unavailable")
+        return "可测范围：页面可达性。"
+
+    monkeypatch.setattr(detection.LLMGenerationProvider, "assess_detection", assess)
+    project_id = _project(client, "site-analysis")
+    response = client.post(f"/api/v1/projects/{project_id}/site/detect", json={"url": "http://8.8.8.8/"})
+    assert response.status_code == 200, response.text
+    result = response.json()["data"]
+    assert result["title"] == CANNED_DETECTION["title"]
+    assert result["probeResults"] == CANNED_DETECTION["probeResults"]
+    if model_fails:
+        assert result["analysis"]["status"] == "failed"
+    else:
+        assert result["analysis"] == {"status": "succeeded", "message": "可测范围：页面可达性。", "model": "test-model"}
 
 
 def test_site_import_persists_scan_and_updates_base_url(
