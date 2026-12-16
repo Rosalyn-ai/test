@@ -100,8 +100,11 @@ def test_settings_forbids_member(client: TestClient, db_session: Session) -> Non
 
 def test_read_returns_environment_defaults(client: TestClient) -> None:
     login(client)
+    from app.modules.system_settings.registry import SPECS
+
     items = _items(client.get(SETTINGS_URL))
-    assert len(items) == 7
+    # US-10.2 新增限额配置后，清单长度以注册表为准，保持「全部来自环境变量」的验收口径。
+    assert len(items) == len(SPECS)
     assert all(item["source"] == "environment" for item in items.values())
     assert all(item["customized"] is False for item in items.values())
     assert items["llm.model"]["defaultValue"] == Settings().llm_model

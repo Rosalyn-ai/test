@@ -1,6 +1,7 @@
 """导入模型，保证元数据注册完整。"""
 
 from app.models.audit import AuditLog
+from app.models.model_usage import ModelBudgetCounter, ModelCallRecord, ModelConfigDraft, ModelLimitAlert
 from app.models.platform import (
     DefectCandidate,
     IdempotencyRecord,
@@ -44,6 +45,10 @@ __all__ = [
     "DataReport",
     "GenerationTarget",
     "GenerationTask",
+    "ModelBudgetCounter",
+    "ModelCallRecord",
+    "ModelConfigDraft",
+    "ModelLimitAlert",
     "Project",
     "ReviewEvent",
     "RunArtifact",
