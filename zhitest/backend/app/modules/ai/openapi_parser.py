@@ -158,6 +158,10 @@ def _operation(
             "required": bool(parameter.get("required")),
         }
         if location == "query":
+            field.update({
+                key: schema[key] for key in ("enum", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "default")
+                if key in schema
+            })
             query.append(field)
         elif location == "path":
             name = str(parameter.get("name") or "")
@@ -196,6 +200,7 @@ def _operation(
         if isinstance(json_body, dict):
             body = _schema(document, json_body.get("schema") or {}, f"{method} {path} requestBody")
     responses: dict[str, Any] = {}
+    response_headers: dict[str, dict[str, Any]] = {}
     raw_responses = operation.get("responses") or {}
     if isinstance(raw_responses, dict):
         for status, payload in raw_responses.items():
@@ -207,6 +212,18 @@ def _operation(
                 json_body = content.get("application/json") if isinstance(content, dict) else None
                 if isinstance(json_body, dict) and json_body.get("schema") is not None:
                     schema = _schema(document, json_body.get("schema"), f"{method} {path} {status}")
+                headers = payload.get("headers")
+                names = sorted({str(name).lower() for name in headers}) if isinstance(headers, dict) else []
+                required_names = []
+                if isinstance(headers, dict):
+                    for name, definition in headers.items():
+                        if isinstance(definition, dict) and "$ref" in definition:
+                            definition = _resolve(document, str(definition["$ref"]), f"{method} {path} response header")
+                        if isinstance(definition, dict) and definition.get("required") is True:
+                            required_names.append(str(name).lower())
+                media = sorted(str(name) for name in content) if isinstance(content, dict) else []
+                if names or media:
+                    response_headers[str(status)] = {"names": names, "requiredNames": sorted(set(required_names)), "mediaTypes": media}
             responses[str(status)] = schema or {"description": "已声明"}
     return {
         "method": method,
@@ -217,6 +234,7 @@ def _operation(
         "pathParams": path_params,
         "body": body,
         "responses": responses,
+        **({"responseHeaders": response_headers} if response_headers else {}),
     }
 
 
@@ -264,7 +282,7 @@ def _schema(document: dict[str, Any], schema: Any, loc: str, seen: set[str] | No
         result["properties"] = properties
     if schema.get("required"):
         result["required"] = list(schema["required"])
-    for key in ("minimum", "maximum", "minLength", "maxLength", "example"):
+    for key in ("minimum", "maximum", "minLength", "maxLength", "example", "enum", "default", "exclusiveMinimum", "exclusiveMaximum"):
         if key in schema:
             result[key] = schema[key]
     return result

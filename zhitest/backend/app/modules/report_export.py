@@ -29,6 +29,15 @@ def _safe(value: Any, default: str = "—") -> str:
     return str(value)
 
 
+def _assertion_evidence(assertion: dict[str, Any]) -> str:
+    message = _safe(assertion.get("message"))
+    if not assertion.get("header"):
+        return message
+    actual = assertion.get("actual")
+    actual_text = " | ".join(str(value) for value in actual) if isinstance(actual, list) else _safe(actual, "未返回")
+    expected = assertion.get("expected")
+    return f"{message}，预期 {_safe(expected, '存在')}，实际 {actual_text}"
+
 def _summary_rows(payload: dict[str, Any]) -> list[tuple[str, str]]:
     data = payload.get("data") or {}
     snapshot = data.get("snapshot") or {}
@@ -38,12 +47,18 @@ def _summary_rows(payload: dict[str, Any]) -> list[tuple[str, str]]:
         f"{line_coverage}% ({coverage.get('coveredLines', 0)}/{coverage.get('totalLines', 0)})"
         if line_coverage is not None else "未采集"
     )
+    executed_interfaces = {
+        (item.get("method"), item.get("path"))
+        for item in data.get("results") or []
+        if item.get("method") and item.get("path") and item.get("status") in {"passed", "assertion_failed"}
+    }
     return [
         ("任务状态", _safe(data.get("status"))),
         ("通过率", _safe(data.get("passRateText"))),
         ("行覆盖率", coverage_text),
         ("用例总数", str(data.get("totalCount", 0))),
         ("已执行", str(data.get("executedCount", 0))),
+        ("已判定接口", str(len(executed_interfaces)) if executed_interfaces else "—"),
         ("通过", str(data.get("passedCount", 0))),
         ("断言失败", str(data.get("assertionFailedCount", 0))),
         ("执行错误", str(data.get("executionErrorCount", 0))),
@@ -51,6 +66,7 @@ def _summary_rows(payload: dict[str, Any]) -> list[tuple[str, str]]:
         ("被测环境", _safe(snapshot.get("baseUrl"))),
         ("环境标签", _safe(snapshot.get("envLabel"))),
         ("AI 研判状态", _safe(payload.get("aiStatus"))),
+        ("研判模型", _safe(data.get("aiModel"))),
         ("生成时间", _safe(payload.get("createdAt"))),
     ]
 
@@ -61,7 +77,7 @@ def render_pdf(payload: dict[str, Any]) -> bytes:
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import CondPageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     font = _font()
     buffer = io.BytesIO()
@@ -77,17 +93,18 @@ def render_pdf(payload: dict[str, Any]) -> bytes:
     )
     title_style = ParagraphStyle("title", fontName=font, fontSize=18, leading=24, spaceAfter=10)
     h2_style = ParagraphStyle("h2", fontName=font, fontSize=12, leading=18, spaceBefore=12, spaceAfter=6)
-    body_style = ParagraphStyle("body", fontName=font, fontSize=9, leading=14)
+    body_style = ParagraphStyle("body", fontName=font, fontSize=9, leading=14, wordWrap="CJK")
 
     data = payload.get("data") or {}
     story: list[Any] = []
-    story.append(Paragraph("智测 ZhiTest · 数据报告", title_style))
+    story.append(Paragraph("智测 ZhiTest · 接口测试报告", title_style))
     story.append(Paragraph(f"运行 ID：{html.escape(_safe(payload.get('runId')))}", body_style))
     if data.get("abortReason"):
         story.append(Paragraph(f"终止原因：{html.escape(_safe(data.get('abortReason')))}", body_style))
-    story.append(Paragraph("一、概要指标", h2_style))
+    story.append(Paragraph("一、范围与执行摘要", h2_style))
+    story.append(Paragraph("依据本次运行选中的用例版本及其断言。通过率按可判定结果计算，代码覆盖率单独统计。", body_style))
 
-    rows = [[k, v] for k, v in _summary_rows(payload)]
+    rows = [[Paragraph(html.escape(value), body_style) for value in row] for row in _summary_rows(payload)]
     table = Table(rows, colWidths=[38 * mm, 130 * mm])
     table.setStyle(
         TableStyle(
@@ -105,33 +122,43 @@ def render_pdf(payload: dict[str, Any]) -> bytes:
     )
     story.append(table)
 
-    story.append(Paragraph("二、逐条执行结果", h2_style))
+    story.append(Paragraph("二、用例明细与执行证据", h2_style))
     results = data.get("results") or []
     if not results:
         story.append(Paragraph("（无执行结果）", body_style))
     for index, item in enumerate(results, start=1):
         request = item.get("request") or {}
         line = (
-            f"{index}. {_safe(request.get('method'))} {_safe(request.get('url'))} "
+            f"{index}. {_safe(item.get('name'))} · {_safe(request.get('method') or item.get('method'))} "
+            f"{_safe(request.get('url') or item.get('path'))} "
             f"· 状态 {_safe(item.get('status'))} · HTTP {_safe(item.get('responseStatus'))}"
         )
         story.append(Paragraph(html.escape(line), body_style))
+        if item.get("scenario"):
+            story.append(Paragraph(html.escape(f"用例场景：{item['scenario']}"), body_style))
         assertions = item.get("assertionResults") or []
         for assertion in assertions:
             mark = "通过" if assertion.get("passed") else "失败"
-            msg = _safe(assertion.get("message"))
+            msg = _assertion_evidence(assertion)
             story.append(Paragraph(html.escape(f"    [{mark}] {msg}"), body_style))
         if item.get("errorMessage"):
             story.append(Paragraph(html.escape(f"    错误：{_safe(item.get('errorMessage'))}"), body_style))
         story.append(Spacer(1, 2))
 
-    ai_message = _safe(payload.get("aiMessage"))
-    story.append(Paragraph("三、AI 研判", h2_style))
-    # 长文本按句号切分，避免单段超长导致渲染异常
-    for part in [p for p in ai_message.replace("\n", " ").split("。") if p.strip()][:40]:
-        story.append(Paragraph(html.escape(part.strip() + "。"), body_style))
+    story.append(CondPageBreak(45 * mm))
+    story.append(Paragraph("三、模型研判与复测建议", h2_style))
+    for line in _safe(payload.get("aiMessage")).splitlines():
+        if line.strip():
+            story.append(Paragraph(html.escape(line.strip()), body_style))
+    story.append(Paragraph("四、范围限制", h2_style))
+    story.append(Paragraph("结论仅适用于本次执行的用例、环境和断言。候选问题需结合证据人工复核。", body_style))
 
-    doc.build(story)
+    def footer(canvas, document):
+        canvas.setFont(font, 8)
+        canvas.setFillColor(colors.HexColor("#6B7789"))
+        canvas.drawRightString(A4[0] - 18 * mm, 9 * mm, f"智测 ZhiTest · 第 {document.page} 页")
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return buffer.getvalue()
 
 
@@ -221,7 +248,7 @@ def render_html(payload: dict[str, Any], *, shared: bool = False) -> str:
     for item in results:
         request = item.get("request") or {}
         assertions = "；".join(
-            f"{'通过' if a.get('passed') else '失败'} {_safe(a.get('message'))}"
+            f"{'通过' if a.get('passed') else '失败'} {_assertion_evidence(a)}"
             for a in (item.get("assertionResults") or [])
         )
         details = assertions
@@ -256,10 +283,14 @@ def render_html(payload: dict[str, Any], *, shared: bool = False) -> str:
         "<h1>智测 ZhiTest · 数据报告</h1>"
         f"{badge}"
         f"<p>运行 ID：{html.escape(_safe(payload.get('runId')))}</p>"
+        "<h2>范围与执行摘要</h2>"
+        "<p>依据本次运行选中的用例版本及其断言。用例通过率与代码覆盖率分别统计。</p>"
+        f"<table>{rows}</table><h2>模型研判与复测建议</h2>"
         f"<p class='analysis'>AI 研判：{html.escape(_safe(data.get('aiModel') or payload.get('aiStatus')))} — "
         f"{html.escape(_safe(payload.get('aiMessage')))}</p>"
-        f"<table>{rows}</table><h2>逐条执行结果</h2>"
+        "<h2>用例明细与执行证据</h2>"
         f"<ol>{''.join(items) if items else '<li>无执行结果</li>'}</ol>"
+        "<h2>范围限制</h2><p>结论仅适用于本次执行的用例、环境和断言。候选问题需结合证据人工复核。</p>"
         f"{footer}"
         "</div></body></html>"
     )

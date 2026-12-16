@@ -3,7 +3,7 @@
 US-07.2 的门禁对「有 pytest 草稿的用例」强制校验，但此前只有源码目标树用例
 （``source_cases.py``）会带草稿，HTTP 接口用例的 ``pytest_code`` 永远为 NULL，
 门禁对它们等于空转。本模块把接口用例的 method / path / headers / query / body
-与 statusCode、jsonType、equals、range 四类断言渲染成可读的 pytest 草稿，
+与状态码、JSON 字段和响应头断言渲染成可读的 pytest 草稿，
 并收集 ``{{var}}`` 模板变量，交给审核门禁与后续隔离执行复用。
 
 设计原则：
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from app.execution.assertions import HEADER_ASSERTIONS
 
 _TEMPLATE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
 
@@ -94,6 +95,15 @@ def _assertion_lines(assertion: dict[str, Any]) -> list[str]:
         if isinstance(expected, int) and not isinstance(expected, bool):
             return [f"    assert response.status_code == {expected}"]
         return []
+    if kind in HEADER_ASSERTIONS:
+        header = str(assertion.get("header") or "")
+        if kind == "headerExists":
+            return [f"    assert {header!r} in response.headers"]
+        values = f"response.raw.headers.getlist({header!r})"
+        expected = assertion.get("expected")
+        if kind == "headerEquals":
+            return [f"    assert {expected!r} in {values}"]
+        return [f"    assert any({expected!r} in value for value in {values})"]
     if kind not in {"jsonType", "equals", "range"}:
         return []
     expr = _accessor(str(assertion.get("path") or ""))

@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ApiClientError, errorText } from "../api/client";
 import { approveCase, baselineGate, batchReview, editCase, generatePytestDraft, listCases, rejectCase, runSourceCase, submitCase, validatePytest } from "../api/resources";
-import type { CaseVersion, PytestIssue } from "../api/resources";
+import type { Assertion, CaseVersion, PytestIssue } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { REVIEW_LABEL } from "../utils/format";
 
@@ -14,6 +14,16 @@ const TABS = [
   { key: "confirmed", label: "已确认" },
   { key: "rejected", label: "已驳回" },
 ];
+
+const HEADER_OPTIONS = [
+  { value: "headerExists", label: "存在" },
+  { value: "headerEquals", label: "等于" },
+  { value: "headerContains", label: "包含" },
+];
+
+function isHeaderAssertion(assertion: Assertion) {
+  return HEADER_OPTIONS.some(({ value }) => value === assertion.type);
+}
 
 interface GateFailure {
   message: string;
@@ -61,6 +71,7 @@ export function ReviewPage() {
   const [tab, setTab] = useState("draft");
   const [current, setCurrent] = useState<CaseVersion | null>(null);
   const [name, setName] = useState("");
+  const [headerAssertions, setHeaderAssertions] = useState<Assertion[]>([]);
   const [dependencies, setDependencies] = useState<string[]>([]);
   const [pytestCode, setPytestCode] = useState("");
   const [liveCode, setLiveCode] = useState("");
@@ -87,6 +98,8 @@ export function ReviewPage() {
   }, [pytestCode]);
 
   const isPytest = current?.method === "PYTEST";
+  const headersChanged = current !== null && JSON.stringify(headerAssertions) !==
+    JSON.stringify(current.assertions.filter(isHeaderAssertion));
   // 源码用例天生是 pytest 用例；接口用例生成草稿后同样进入 pytest 代码编辑与门禁。
   const hasPytestDraft = Boolean(isPytest) || Boolean(pytestCode.trim());
 
@@ -147,7 +160,10 @@ export function ReviewPage() {
       if (action === "reject") return rejectCase(current.id, reason);
       if (current.method === "PYTEST") return editCase(current.id, { name, pytestCode });
       // 接口用例生成过 pytest 草稿时，保存也要把草稿一起带回，否则修改会丢失。
-      const body: { name?: string; dependencies?: string[]; pytestCode?: string } = { name, dependencies };
+      const body: Parameters<typeof editCase>[1] = { name, dependencies };
+      if (headersChanged) {
+        body.assertions = [...current.assertions.filter((item) => !isHeaderAssertion(item)), ...headerAssertions];
+      }
       if (pytestCode.trim()) body.pytestCode = pytestCode;
       return editCase(current.id, body);
     },
@@ -155,7 +171,10 @@ export function ReviewPage() {
       setMessage(null);
       setGateFailure(null);
       setGateDecision(null);
-      if (envelope) setCurrent(envelope.data);
+      if (envelope) {
+        setCurrent(envelope.data);
+        setHeaderAssertions(envelope.data.assertions.filter(isHeaderAssertion));
+      }
       setRejectOpen(false);
       setReason("");
       await refresh();
@@ -256,6 +275,7 @@ export function ReviewPage() {
           onClick: () => {
             setCurrent(record);
             setName(record.name);
+            setHeaderAssertions(record.assertions.filter(isHeaderAssertion));
             setDependencies(record.dependencies ?? []);
             setPytestCode(record.pytestCode ?? "");
             setLiveCode(record.pytestCode ?? "");
@@ -309,6 +329,32 @@ export function ReviewPage() {
                   optionFilterProp="label"
                   options={(dependencyCases.data ?? []).filter((item) => item.caseId !== current.caseId)
                     .map((item) => ({ value: item.caseId, label: item.name }))} />
+              </Form.Item>}
+              {!isPytest && <Form.Item label="响应头断言">
+                <Space direction="vertical" style={{ width: "100%" }}>
+                  {headerAssertions.map((assertion, index) => {
+                    const update = (value: Assertion) => setHeaderAssertions((items) =>
+                      items.map((item, i) => i === index ? value : item));
+                    return (
+                      <Space key={index} wrap>
+                        <Input aria-label="响应头名称" placeholder="Content-Type" maxLength={128}
+                          value={assertion.header ?? ""} onChange={(event) => update({ ...assertion, header: event.target.value })} />
+                        <Select aria-label="响应头比较方式" style={{ width: 92 }} value={assertion.type}
+                          options={HEADER_OPTIONS} onChange={(type) => update(
+                            type === "headerExists" ? { type, header: assertion.header } : { ...assertion, type }
+                          )} />
+                        {assertion.type !== "headerExists" && <Input aria-label="响应头期望值" placeholder="application/pdf"
+                          maxLength={1024} value={String(assertion.expected ?? "")}
+                          onChange={(event) => update({ ...assertion, expected: event.target.value })} />}
+                        <Button danger onClick={() => setHeaderAssertions((items) => items.filter((_, i) => i !== index))}>移除</Button>
+                      </Space>
+                    );
+                  })}
+                  <Button onClick={() => setHeaderAssertions((items) => [...items, { type: "headerExists", header: "" }])}>
+                    添加响应头断言
+                  </Button>
+                  {headersChanged && <Typography.Text type="secondary">保存修改后即可提交审核。</Typography.Text>}
+                </Space>
               </Form.Item>}
             </Form>
             {hasPytestDraft ? (
@@ -366,17 +412,17 @@ export function ReviewPage() {
                 }}>隔离执行 pytest</Button>
               )}
               {current.method !== "PYTEST" && (current.reviewStatus === "draft" || current.reviewStatus === "rejected") && (
-                <Button onClick={() => draftGen.mutate()} loading={draftGen.isPending}>
+                <Button onClick={() => draftGen.mutate()} loading={draftGen.isPending} disabled={headersChanged}>
                   生成 pytest 草稿
                 </Button>
               )}
               <Button onClick={() => act.mutate("edit")} loading={act.isPending}>
                 保存修改
               </Button>
-              <Button onClick={() => act.mutate("submit")} disabled={gateBlocked || (current.reviewStatus !== "draft" && current.reviewStatus !== "rejected")} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
+              <Button onClick={() => act.mutate("submit")} disabled={headersChanged || gateBlocked || (current.reviewStatus !== "draft" && current.reviewStatus !== "rejected")} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
                 提交审核
               </Button>
-              <Button type="primary" onClick={() => act.mutate("approve")} disabled={gateBlocked || current.reviewStatus !== "pending_review"} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
+              <Button type="primary" onClick={() => act.mutate("approve")} disabled={headersChanged || gateBlocked || current.reviewStatus !== "pending_review"} title={gateBlocked ? "基线校验未通过，需先修复 pytest 代码" : undefined}>
                 审核通过
               </Button>
               <Button danger onClick={() => setRejectOpen(true)} disabled={current.reviewStatus !== "pending_review"}>

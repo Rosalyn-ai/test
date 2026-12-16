@@ -252,12 +252,13 @@ class _NestedProvider:
     def generate(self, *, project_name: str, contract: dict) -> list[dict]:
         path = contract["path"]
         method = contract["method"]
+        status = next(int(code) for code in contract["responses"] if code.startswith("2"))
         return [
             {
                 "name": f"{method} {path} 可用",
                 "request": {"method": method, "path": path},
                 "assertions": [
-                    {"type": "status", "expected": 200},
+                    {"type": "status", "expected": status},
                     {"type": "bodyPath", "path": "items", "expected": "array"},
                 ],
             },
@@ -336,7 +337,7 @@ def test_worker_uses_saved_detection_guidance(client: TestClient, db_session: Se
             "name": "契约功能检查",
             "method": contract["method"],
             "relativePath": contract["path"],
-            "assertions": [{"type": "statusCode", "expected": 200}],
+            "assertions": [{"type": "statusCode", "expected": next(int(code) for code in contract["responses"] if code.startswith("2"))}],
         }
         different = {**valid, "method": "DELETE" if contract["method"] != "DELETE" else "GET"}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [valid, different]})}}]})

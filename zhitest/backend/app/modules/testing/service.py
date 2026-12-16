@@ -11,7 +11,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.errors import AppError
+from app.execution.assertions import HEADER_ASSERTIONS, validate_header_assertion
 from app.models.project import Project
+from app.modules.ai.mock_provider import GENERATION_CASE_GOAL, QUERY_COVERAGE_SCENARIO, MockGenerationProvider
 from app.models.testing import (
     ApiEndpoint,
     DataReport,
@@ -178,6 +180,9 @@ def create_generation_task(
 
 def generation_payload(db: Session, task: GenerationTask) -> dict[str, object]:
     targets = list(db.scalars(select(GenerationTarget).where(GenerationTarget.task_id == task.id)).all())
+    counts = dict(db.execute(
+        select(TestCase.endpoint_id, func.count()).where(TestCase.generation_task_id == task.id).group_by(TestCase.endpoint_id)
+    ).all())
     return {
         "id": str(task.id),
         "projectId": str(task.project_id),
@@ -186,6 +191,11 @@ def generation_payload(db: Session, task: GenerationTask) -> dict[str, object]:
         "model": task.model_name,
         "hasDetectionGuidance": bool(task.detection_guidance),
         "targetCount": len(targets),
+        "draftCount": sum(counts.values()),
+        "caseGoalPerEndpoint": GENERATION_CASE_GOAL,
+        "underGoalCount": sum(
+            item.status == "succeeded" and counts.get(item.endpoint_id, 0) < GENERATION_CASE_GOAL for item in targets
+        ),
         "succeededCount": sum(1 for item in targets if item.status == "succeeded"),
         "failedCount": sum(1 for item in targets if item.status == "failed"),
         "error": task.error,
@@ -198,6 +208,7 @@ def generation_payload(db: Session, task: GenerationTask) -> dict[str, object]:
                 "endpointId": str(item.endpoint_id),
                 "status": item.status,
                 "attempts": item.attempts,
+                "draftCount": counts.get(item.endpoint_id, 0),
                 "error": item.error,
             }
             for item in targets
@@ -657,6 +668,13 @@ def edit_version(
     }
     if not proposed["name"]:
         raise AppError(422, "VALIDATION_ERROR", "用例名称不能为空")
+    if assertions is not None:
+        try:
+            for assertion in assertions:
+                if assertion.get("type") in HEADER_ASSERTIONS:
+                    validate_header_assertion(assertion)
+        except ValueError as error:
+            raise AppError(422, "VALIDATION_ERROR", str(error)) from error
     meta_values: dict[str, Any] = {
         "name": name,
         "description": description,
@@ -1131,6 +1149,7 @@ def _write_report(db: Session, run: TestRun) -> DataReport:
             {
                 "caseVersionId": str(item.case_version_id),
                 "name": version_map[item.case_version_id].name if item.case_version_id in version_map else "",
+                "scenario": version_map[item.case_version_id].scenario if item.case_version_id in version_map else "",
                 "method": version_map[item.case_version_id].method if item.case_version_id in version_map else None,
                 "path": version_map[item.case_version_id].relative_path if item.case_version_id in version_map else None,
                 "status": item.status,
@@ -1193,11 +1212,21 @@ def validate_generated_case(case: dict[str, Any], contract: dict[str, Any]) -> N
     assertions = case.get("assertions")
     if not isinstance(assertions, list) or not assertions:
         raise ValueError(f"用例「{name}」: 无断言用例")
-    allowed = {"statusCode", "jsonType", "equals", "range"}
+    allowed = {"statusCode", "jsonType", "equals", "range"} | HEADER_ASSERTIONS
     for assertion in assertions:
         kind = assertion.get("type") if isinstance(assertion, dict) else None
         if kind not in allowed:
             raise ValueError(f"用例「{name}」: 不支持的断言类型 {kind!r}")
+        if kind in HEADER_ASSERTIONS:
+            validate_header_assertion(assertion)
+        responses = contract.get("responses") or {}
+        if kind == "statusCode" and responses:
+            expected = assertion.get("expected")
+            if type(expected) is not int or not 100 <= expected <= 599:
+                raise ValueError(f"用例「{name}」: 状态码断言必须为有效整数")
+            declared = {str(code).upper() for code in responses}
+            if not {str(expected), f"{expected // 100}XX", "DEFAULT"} & declared:
+                raise ValueError(f"用例「{name}」: 状态码 {expected} 未在契约声明")
     if case.get("relativePath") != contract.get("path"):
         raise ValueError(
             f"用例「{name}」: 路径 {case.get('relativePath')!r} 与契约 {contract.get('path')!r} 不一致"
@@ -1214,6 +1243,7 @@ def partition_generated_cases(
 
     accepted: list[dict[str, Any]] = []
     errors: list[str] = []
+    fingerprints: set[str] = set()
     for item in cases:
         if not isinstance(item, dict):
             errors.append("用例「未命名」: 不是对象")
@@ -1224,8 +1254,31 @@ def partition_generated_cases(
         except ValueError as exc:
             errors.append(str(exc))
             continue
+        fingerprint = json.dumps(
+            [normalized[field] for field in ("method", "relativePath", "headers", "query", "pathParams", "body")]
+            + [sorted(json.dumps(item, sort_keys=True) for item in normalized["assertions"])],
+            sort_keys=True,
+        )
+        if fingerprint in fingerprints:
+            continue
+        fingerprints.add(fingerprint)
         accepted.append(normalized)
+        if len(accepted) >= GENERATION_CASE_GOAL:
+            break
     return accepted, errors
+
+
+def complete_llm_drafts(
+    drafts: list[dict[str, Any]], contract: dict[str, Any], project_name: str
+) -> list[dict[str, Any]]:
+    if len(drafts) >= GENERATION_CASE_GOAL or not contract.get("query"):
+        return drafts
+    rule_cases = MockGenerationProvider().generate(project_name=project_name, contract=contract)
+    variants = [case for case in rule_cases if case["scenario"] == QUERY_COVERAGE_SCENARIO]
+    if not variants:
+        return drafts
+    accepted, _ = partition_generated_cases([*drafts, rule_cases[0], *variants], contract)
+    return accepted
 
 
 def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = None) -> None:
@@ -1287,6 +1340,8 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
                 meter.reserve()
                 drafted = provider.generate(project_name=project.name, contract=endpoint.contract, **generation_options)
                 accepted, errors = partition_generated_cases(list(drafted or []), endpoint.contract)
+                if isinstance(provider, LLMGenerationProvider):
+                    accepted = complete_llm_drafts(accepted, endpoint.contract, project.name)
                 if not accepted:
                     raise ValueError("；".join(errors) if errors else "生成结果为空")
                 # 等待模型期间不占用项目锁，落库前再次校验资产版本和归档状态。

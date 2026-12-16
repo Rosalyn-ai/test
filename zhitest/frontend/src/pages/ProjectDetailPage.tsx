@@ -456,7 +456,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
               }
             }}
           >
-            检测网站
+            通过 URL 识别接口
           </Button>
         </Space>
         {siteResult ? (
@@ -498,7 +498,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
               <Alert
                 type="warning"
                 showIcon
-                message="没有探测到可解析的 OpenAPI/Swagger 接口定义。可以粘贴文档到上方 OpenAPI 区域，或换一个地址重试。"
+                message="未发现可导入的 OpenAPI/Swagger 接口定义。可直接填写公开契约文件 URL 后重试。"
               />
             ) : (
               siteResult.specCandidates.map((candidate) => (
@@ -565,10 +565,16 @@ function ProjectDetail({ projectId }: { projectId: string }) {
         <Alert
           type={generation.data.status === "failed" ? "error" : "info"}
           showIcon
-          message={`生成任务 ${generation.data.status}（${generation.data.model ? `${generation.data.provider} / ${generation.data.model}` : generation.data.provider}）成功 ${generation.data.succeededCount} / 失败 ${generation.data.failedCount}`}
-          description={generation.data.hasDetectionGuidance
-            ? generation.data.provider === "llm" ? "此任务已附带检测建议。" : "当前使用 Mock Provider，检测建议未发送给模型。"
-            : undefined}
+          message={`生成任务 ${generation.data.status}（${generation.data.model ? `${generation.data.provider} / ${generation.data.model}` : generation.data.provider}）· 接口成功 ${generation.data.succeededCount} / 失败 ${generation.data.failedCount}`}
+          description={[
+            generation.data.draftCount !== undefined
+              ? `已保存 ${generation.data.draftCount} 条草稿，每接口目标 ${generation.data.caseGoalPerEndpoint} 条。`
+              : null,
+            generation.data.underGoalCount
+              ? `${generation.data.underGoalCount} 个接口生成数量低于目标，请核对契约描述和实际可测场景。`
+              : null,
+            generation.data.hasDetectionGuidance && generation.data.provider === "llm" ? "此任务已附带检测建议。" : null,
+          ].filter(Boolean).join(" ")}
         />
       ) : null}
       <SourceSnapshotCard key={projectId} projectId={projectId} archived={archived} />

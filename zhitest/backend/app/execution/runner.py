@@ -18,6 +18,8 @@ from sqlalchemy.orm import Session
 
 from app.execution.assertions import evaluate_assertions
 from app.execution.coverage import collect_coverage
+from app.execution.redaction import redact_record
+from app.execution.ssrf import send_checked
 from app.models.project import Project
 from app.models.testing import RunResult, TestCaseVersion, TestRun
 from app.modules.artifacts.service import archive_run_safely
@@ -25,7 +27,9 @@ from app.modules.testing.service import _write_report, assert_base_url_allowed
 
 logger = logging.getLogger("zhitest.runner")
 
-Transport = Callable[[dict[str, Any]], tuple[int | None, str, str | None, str | None]]
+BasicResponse = tuple[int | None, str, str | None, str | None]
+HeaderResponse = tuple[int | None, str, str | None, str | None, list[tuple[str, str]]]
+Transport = Callable[[dict[str, Any]], BasicResponse | HeaderResponse]
 READ_METHODS = {"GET", "HEAD"}
 
 
@@ -231,10 +235,14 @@ def _execute_case(base_url: str, version: TestCaseVersion, transport: Transport)
         assert_base_url_allowed(url)
     except Exception as exc:
         return _error_outcome(request, "target_rejected", str(exc), 1)
-    status, body, error_class, error_message = transport(request)
+    result = transport(request)
+    status, body, error_class, error_message = result[:4]
     if error_class:
         return _error_outcome(request, error_class, error_message or error_class, 1, status, body)
-    assertions = evaluate_assertions(list(version.assertions or []), status_code=status, body_text=body)
+    assertions = evaluate_assertions(
+        list(version.assertions or []), status_code=status, body_text=body,
+        response_headers=result[4] if len(result) == 5 else None,
+    )
     passed = all(item["passed"] for item in assertions) if assertions else False
     return {
         "status": "passed" if passed else "assertion_failed",
@@ -269,18 +277,19 @@ def _error_outcome(
 
 
 def _save_result(db: Session, run: TestRun, version: TestCaseVersion, ordinal: int, outcome: dict[str, Any]) -> None:
+    evidence = redact_record(outcome, version.assertions)
     db.add(
         RunResult(
             run_id=run.id,
             case_version_id=version.id,
             ordinal=ordinal,
             status=outcome["status"],
-            request=outcome["request"],
+            request=evidence["request"],
             response_status=outcome["response_status"],
-            response_body=outcome["response_body"],
+            response_body=evidence["response_body"],
             error_class=outcome["error_class"],
-            error_message=outcome["error_message"],
-            assertion_results=outcome["assertion_results"],
+            error_message=evidence["error_message"],
+            assertion_results=evidence["assertion_results"],
             attempt_count=outcome["attempt_count"],
             created_at=datetime.now(timezone.utc),
         )
@@ -368,33 +377,37 @@ def _build_url(base_url: str, path: str, path_params: dict[str, Any]) -> str:
     return urljoin(base_url.rstrip("/") + "/", rendered.lstrip("/"))
 
 
-def _http_transport(request: dict[str, Any]) -> tuple[int | None, str, str | None, str | None]:
+def _http_transport(request: dict[str, Any]) -> BasicResponse | HeaderResponse:
     timeout = float(request.get("timeout") or 30)
     try:
         # trust_env=False：测试流量必须直连被测目标，不能走宿主机的系统代理
         # （Windows 上 httpx 会读取 IE/系统代理设置，会把回环地址转发给代理导致 502）。
         with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as client:
-            response = client.request(
+            response = send_checked(
+                client,
                 request["method"],
                 request["url"],
                 params=request.get("query") or None,
                 headers=request.get("headers") or None,
                 json=request.get("body") if request.get("body") is not None else None,
             )
-            if 300 <= response.status_code < 400:
+            if request["method"] in READ_METHODS and response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("location")
                 if location:
                     target = urljoin(str(response.url), location)
                     try:
-                        assert_base_url_allowed(target)
+                        response = send_checked(client, request["method"], target)
                     except AppError as exc:
                         return None, "", "ssrf_redirect", exc.message
-                    response = client.request(request["method"], target)
+    except AppError as exc:
+        return None, "", "target_rejected", exc.message
     except httpx.TimeoutException:
         return None, "", "timeout", "请求超时"
     except httpx.TransportError as exc:
         return None, "", "connect_error", str(exc)
-    return response.status_code, response.text, None, None
+    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    body = "" if media_type in {"application/pdf", "application/octet-stream"} or media_type.startswith("image/") else response.text
+    return response.status_code, body, None, None, response.headers.multi_items()
 
 
 def counts_from_results(db: Session, run: TestRun) -> None:

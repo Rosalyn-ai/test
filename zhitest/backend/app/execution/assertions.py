@@ -1,9 +1,23 @@
-"""四种断言：statusCode、jsonType、equals、range。"""
+"""Validate HTTP status, JSON body and response headers."""
 
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
+
+HEADER_ASSERTIONS = {"headerExists", "headerEquals", "headerContains"}
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+
+
+def validate_header_assertion(assertion: dict[str, Any]) -> None:
+    header = assertion.get("header")
+    if not isinstance(header, str) or not _HEADER_NAME.fullmatch(header):
+        raise ValueError("响应头断言需要有效的 Header 名称")
+    if assertion.get("type") != "headerExists":
+        expected = assertion.get("expected")
+        if not isinstance(expected, str) or not expected or len(expected) > 1024 or "\r" in expected or "\n" in expected:
+            raise ValueError("响应头断言的期望值须为 1 至 1024 字符的单行文本")
 
 
 def parse_json(text: str) -> tuple[bool, Any]:
@@ -53,11 +67,15 @@ def evaluate_assertions(
     *,
     status_code: int | None,
     body_text: str,
+    response_headers: list[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     is_json, document = parse_json(body_text) if body_text else (False, None)
     results: list[dict[str, Any]] = []
     for assertion in assertions:
         kind = assertion.get("type")
+        if kind in HEADER_ASSERTIONS:
+            results.append(_header_assertion(assertion, response_headers))
+            continue
         if kind == "statusCode":
             expected = assertion.get("expected")
             passed = status_code == expected
@@ -104,6 +122,26 @@ def evaluate_assertions(
                 }
             )
     return results
+
+
+def _header_assertion(assertion: dict[str, Any], headers: list[tuple[str, str]] | None) -> dict[str, Any]:
+    kind = assertion["type"]
+    try:
+        validate_header_assertion(assertion)
+    except ValueError as error:
+        return _fail(kind, "invalid_header_assertion", None, None, str(error))
+    header = assertion["header"]
+    expected = assertion.get("expected") if kind != "headerExists" else None
+    actual = [value.strip() for name, value in headers or [] if name.lower() == header.lower()]
+    if not actual:
+        result = _fail(kind, "missing_header", expected, None, f"缺少响应头 {header}")
+    elif kind == "headerExists" or (kind == "headerEquals" and expected in actual) or (
+        kind == "headerContains" and any(expected in value for value in actual)
+    ):
+        result = _ok(kind, expected, actual, f"响应头 {header} 符合断言")
+    else:
+        result = _fail(kind, "header_mismatch", expected, actual, f"响应头 {header} 与预期不符")
+    return {**result, "header": header}
 
 
 def _json_type(path: str, expected: Any, state: str, actual: Any) -> dict[str, Any]:

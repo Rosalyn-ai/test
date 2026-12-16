@@ -244,7 +244,8 @@ def test_auto_report_preserves_results_and_uses_run_guidance(
         contract = prompt["contract"]
         case = {
             "name": "功能测试", "method": contract["method"], "relativePath": contract["path"],
-            "pathParams": {"id": "p-1"}, "assertions": [{"type": "statusCode", "expected": 200}],
+            "pathParams": {"id": "p-1"},
+            "assertions": [{"type": "statusCode", "expected": next(int(code) for code in contract["responses"] if code.startswith("2"))}],
         }
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"cases": [case]})}}]})
 
@@ -323,6 +324,8 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
         assert finished.status == "succeeded"
         assert finished.assertion_failed_count > 0
         assert finished.passed_count > 0
+        notifications = client.get("/api/v1/notifications").json()["data"]["items"]
+        assert sum(item["title"] == "执行完成" for item in notifications) == 1
         report = db_session.scalar(select(testing_models.DataReport).where(testing_models.DataReport.run_id == run_id))
         assert report is not None
         # 柴诗雨：无真实模型密钥时，报告由内置规则研判，状态为 mock
@@ -369,6 +372,20 @@ def test_worker_executes_against_author_sut_and_keeps_report(client: TestClient,
             assert exported.headers["content-type"] == media_type
             assert exported.headers["content-disposition"].endswith(f'.{export_format}"')
             assert exported.content.startswith(signature)
+            if export_format == "pdf":
+                from app.execution.assertions import evaluate_assertions
+
+                checks = evaluate_assertions(
+                    [
+                        {"type": "statusCode", "expected": 200},
+                        {"type": "headerEquals", "header": "Content-Type", "expected": "application/pdf"},
+                        {"type": "headerContains", "header": "Content-Disposition", "expected": ".pdf"},
+                    ],
+                    status_code=exported.status_code,
+                    body_text="",
+                    response_headers=exported.headers.multi_items(),
+                )
+                assert len(checks) == 3 and all(check["passed"] for check in checks)
         from datetime import datetime
 
         from app.modules.testing.artifacts import ArtifactStore

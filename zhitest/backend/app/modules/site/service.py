@@ -21,9 +21,8 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.clock import utcnow
-from app.core.config import get_settings
 from app.core.errors import AppError
-from app.execution.ssrf import assert_target_allowed
+from app.execution.ssrf import assert_target_allowed, send_checked
 from app.models.platform import ProjectEnvironment
 from app.models.user import User
 from app.modules.audit.service import write_audit
@@ -39,6 +38,7 @@ REQUEST_TIMEOUT = 10.0
 PROBE_WORKERS = 5
 
 SPEC_PATHS = (
+    "/.well-known/openapi.json",
     "/openapi.json",
     "/openapi.yaml",
     "/swagger.json",
@@ -104,13 +104,11 @@ def parse_site_url(url: str) -> str:
 
 
 def _client(transport: httpx.BaseTransport | None = None) -> httpx.Client:
-    settings = get_settings()
     return httpx.Client(
         timeout=REQUEST_TIMEOUT,
         follow_redirects=False,
-        # 不走宿主系统代理（与执行器一致），需要时显式配置 ZHITEST_GITHUB_PROXY
+        # 连接使用已校验的目标 IP。
         trust_env=False,
-        proxy=settings.github_proxy or None,
         transport=transport,
     )
 
@@ -123,9 +121,8 @@ def _follow_redirects(
     current = start_url
     chain: list[dict[str, Any]] = []
     for _ in range(MAX_REDIRECTS + 1):
-        assert_target_allowed(current)
         try:
-            response = client.get(current)
+            response = send_checked(client, "GET", current)
         except httpx.HTTPError as exc:
             raise AppError(502, "UPSTREAM_ERROR", f"访问站点失败：{type(exc).__name__}") from exc
         if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
@@ -143,8 +140,7 @@ def _follow_redirects(
 
 def _fetch_quiet(client: httpx.Client, url: str) -> httpx.Response | None:
     try:
-        assert_target_allowed(url)
-        return client.get(url)
+        return send_checked(client, "GET", url)
     except (httpx.HTTPError, AppError):
         return None
 
@@ -162,6 +158,11 @@ def _text(response: httpx.Response, cap: int) -> str:
 
 def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[str, Any]:
     normalized = parse_site_url(url)
+    supplied_path = urlsplit(url.strip()).path
+    direct_contract = (
+        supplied_path if supplied_path.startswith("/") and not supplied_path.startswith("//")
+        and supplied_path.lower().endswith((".json", ".yaml", ".yml")) else None
+    )
     with _client(transport) as client:
         response, chain = _follow_redirects(client, normalized)
         final_url = str(response.url)
@@ -198,7 +199,7 @@ def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[
             probe = _fetch_quiet(client, urljoin(final_url, path))
             probe_results.append({"path": path, "status": probe.status_code if probe is not None else None})
 
-        candidates = _probe_specs(client, final_url)
+        candidates = _probe_specs(client, final_url, direct_contract)
     return {
         "url": normalized,
         "finalUrl": final_url,
@@ -212,7 +213,7 @@ def detect_site(url: str, transport: httpx.BaseTransport | None = None) -> dict[
     }
 
 
-def _probe_specs(client: httpx.Client, base_url: str) -> list[dict[str, Any]]:
+def _probe_specs(client: httpx.Client, base_url: str, direct_contract: str | None = None) -> list[dict[str, Any]]:
     from app.modules.ai.openapi_parser import parse_openapi_document
 
     def probe(path: str) -> dict[str, Any]:
@@ -238,15 +239,19 @@ def _probe_specs(client: httpx.Client, base_url: str) -> list[dict[str, Any]]:
             return entry
         try:
             parsed = parse_openapi_document(raw)
-            entry["parseOk"] = True
+            entry["parseOk"] = not parsed["errors"]
             entry["endpointCount"] = len(parsed["endpoints"])
             entry["openapi"] = parsed["openapi"]
+            if parsed["errors"]:
+                error = parsed["errors"][0]
+                entry["error"] = f"{error['loc']}：{error['msg']}"
         except ValueError as exc:
             entry["error"] = str(exc)
         return entry
 
     with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
-        return list(pool.map(probe, SPEC_PATHS))
+        paths = tuple(dict.fromkeys((direct_contract, *SPEC_PATHS))) if direct_contract else SPEC_PATHS
+        return list(pool.map(probe, paths))
 
 
 def _scan_summary(detection: dict[str, Any]) -> dict[str, Any]:
@@ -268,7 +273,7 @@ def _fetch_spec(client: httpx.Client, base_url: str, spec_path: str) -> str:
     target = urljoin(base_url, "/" + spec_path.lstrip("/"))
     assert_target_allowed(target)
     try:
-        response = client.get(target)
+        response = send_checked(client, "GET", target)
     except httpx.HTTPError as exc:
         raise AppError(502, "UPSTREAM_ERROR", f"拉取接口定义失败：{type(exc).__name__}") from exc
     if response.status_code >= 400:
