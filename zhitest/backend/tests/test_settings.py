@@ -26,7 +26,7 @@ from app.db.session import engine
 from app.models.audit import AuditLog
 from app.models.system_setting import SystemSetting
 from app.models.user import User
-from app.modules.system_settings.service import KEEP_SECRET, load_on_startup, report_model_settings
+from app.modules.system_settings.service import KEEP_SECRET, load_on_startup, report_model_settings, settings_load_status
 from tests.helpers import login
 
 SETTINGS_URL = "/api/v1/settings"
@@ -354,3 +354,110 @@ def test_wrong_deployment_key_never_returns_ciphertext_as_model_key(
     with pytest.raises(AppError) as error:
         report_model_settings(db_session)
     assert error.value.code == "SETTINGS_KEY_ERROR"
+
+
+# ---- 启动装载状态可见性（Issue #46） ----
+
+def test_startup_status_ok_after_clean_load() -> None:
+    status = load_on_startup()
+    assert status.ok and status.reason is None
+    assert settings_load_status() == status
+    assert status.as_dict() == {"status": "ok", "code": None, "overrides": 0}
+
+
+def test_startup_decrypt_failure_is_visible_and_atomic(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.modules.system_settings.service import _seal
+
+    db_session.add(SystemSetting(key="llm.apiKey", value=_seal("dummy-key")))
+    db_session.commit()
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "a-different-32-char-deployment-key")
+    get_settings.cache_clear()
+    try:
+        status = load_on_startup()
+        assert not status.ok
+        assert status.reason == "SETTINGS_KEY_ERROR"
+        # apply_overrides 失败时不得写入半套运行时覆盖
+        assert _RUNTIME_OVERRIDES == {}
+        assert settings_load_status() is not None
+        assert settings_load_status().as_dict()["status"] == "degraded"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_startup_pending_migration_is_reported(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_session.add(SystemSetting(key="llm.apiKey", value="legacy-plaintext"))
+    db_session.commit()
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "")
+    get_settings.cache_clear()
+    try:
+        status = load_on_startup()
+        assert not status.ok
+        assert status.reason == "SETTINGS_MIGRATION_PENDING"
+        assert status.overrides >= 1
+        db_session.expire_all()
+        row = db_session.scalar(select(SystemSetting).where(SystemSetting.key == "llm.apiKey"))
+        assert row and isinstance(row.value, str)  # 缺密钥时不得改成加密值
+    finally:
+        get_settings.cache_clear()
+
+
+def test_startup_migration_error_is_classified(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_session.add(SystemSetting(key="llm.apiKey", value="legacy-plaintext"))
+    db_session.commit()
+
+    def boom(_value: str):
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr("app.modules.system_settings.service._seal", boom)
+    status = load_on_startup()
+    assert not status.ok
+    assert status.reason == "SETTINGS_LOAD_FAILED"
+
+
+def test_health_exposes_degraded_status(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.modules.system_settings.service import _seal
+
+    db_session.add(SystemSetting(key="llm.apiKey", value=_seal("dummy-key")))
+    db_session.commit()
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "another-different-32-char-key-0001")
+    get_settings.cache_clear()
+    try:
+        load_on_startup()
+        health = client.get("/api/v1/health")
+        assert health.status_code == 200  # 保持 200，避免探针触发重启风暴
+        assert health.json()["data"]["settings"]["status"] == "degraded"
+        assert health.json()["data"]["settings"]["code"] == "SETTINGS_KEY_ERROR"
+        login(client)
+        # 解密失败时配置接口仍按既有语义返回 503，不把密文当配置值返回
+        settings_response = client.get(SETTINGS_URL)
+        assert settings_response.status_code == 503
+        assert settings_response.json()["code"] == "SETTINGS_KEY_ERROR"
+    finally:
+        get_settings.cache_clear()
+
+
+def test_overview_exposes_pending_migration_status(
+    client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_session.add(SystemSetting(key="llm.apiKey", value="legacy-plaintext"))
+    db_session.commit()
+    monkeypatch.setenv("ZHITEST_SECRET_KEY", "")
+    get_settings.cache_clear()
+    try:
+        load_on_startup()
+        login(client)
+        response = client.get(SETTINGS_URL)
+        assert response.status_code == 200, response.text
+        status = response.json()["data"]["overview"]["settingsStatus"]
+        assert status["status"] == "degraded"
+        assert status["code"] == "SETTINGS_MIGRATION_PENDING"
+    finally:
+        get_settings.cache_clear()

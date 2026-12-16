@@ -15,7 +15,7 @@ from app.core.responses import success
 from app.models.testing import DataReport
 from app.models.user import User
 from app.modules.report_export import render_html
-from app.modules.sharing import create_share_token, verify_share_token
+from app.modules.sharing import create_share_token, require_share_secret, verify_share_token
 from app.modules.testing.service import report_for_run, report_payload
 
 router = APIRouter()
@@ -34,6 +34,7 @@ def create_report_share(
 ) -> dict[str, object]:
     """生成只读分享链接（需登录；链接本身免登录可访问）。"""
     report_for_run(db, user, run_id)  # 鉴权：只有能查看该报告的人才能生成分享
+    require_share_secret()  # 生产缺部署密钥时返回 503，不签发用兜底常量签名的链接
     token, expires_at = create_share_token(str(run_id), ttl_seconds=body.ttlSeconds)
     return success(
         {

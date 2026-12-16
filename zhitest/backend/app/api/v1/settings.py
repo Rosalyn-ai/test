@@ -24,6 +24,7 @@ from app.modules.system_settings.service import (
     model_config_view,
     reset_all,
     save_model_draft,
+    settings_load_status,
     update_values,
 )
 
@@ -39,12 +40,15 @@ class UpdatePayload(BaseModel):
 def _overview(db: Session, admin: User, settings: Settings) -> dict[str, Any]:
     user_count = db.scalar(select(func.count()).select_from(User)) or 0
     project_count = db.scalar(select(func.count()).select_from(Project)) or 0
+    status = settings_load_status()
     return {
         "role": admin.role,
         "environment": settings.env,
         "appName": settings.app_name,
         "userCount": int(user_count),
         "projectCount": int(project_count),
+        # 启动装载失败时管理员在配置页直接看到降级原因，而不是悄然回退默认值。
+        "settingsStatus": status.as_dict() if status is not None else {"status": "unknown", "code": None, "overrides": 0},
     }
 
 
