@@ -8,7 +8,16 @@ from app.api.deps import client_ip, get_current_user, get_db
 from app.core.config import Settings, get_settings
 from app.core.responses import success
 from app.models.user import User
-from app.modules.projects.service import create_project, get_owned_project, list_projects, project_payload, validate_base_url
+from app.modules.projects.service import (
+    archive_project,
+    create_project,
+    delete_project,
+    get_owned_project,
+    list_projects,
+    project_payload,
+    restore_project,
+    validate_base_url,
+)
 
 router = APIRouter()
 
@@ -87,3 +96,45 @@ def detail(
 ) -> dict[str, object]:
     project = get_owned_project(db, user, project_id)
     return success(project_payload(project, db))
+
+
+# ── US-01.3：归档 / 恢复 / 软删除生命周期（AC-24）─────────────────────────
+
+
+@router.post("/{project_id}/archive")
+def archive(
+    project_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """归档项目：禁止新生成/审核修改/执行，活动任务继续到终态。"""
+    project = archive_project(db, user, project_id, ip=client_ip(request, settings))
+    return success(project_payload(project, db), "已归档，进行中的任务会继续到终态")
+
+
+@router.post("/{project_id}/restore")
+def restore(
+    project_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """恢复已归档项目，重新允许写入与执行。"""
+    project = restore_project(db, user, project_id, ip=client_ip(request, settings))
+    return success(project_payload(project, db), "已恢复")
+
+
+@router.delete("/{project_id}")
+def remove(
+    project_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """软删除项目；有活动任务则 409 拒绝，运行证据不静默级联删除。"""
+    project = delete_project(db, user, project_id, ip=client_ip(request, settings))
+    return success(project_payload(project, db), "已删除，可联系管理员在保留期内恢复")
