@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -87,7 +88,15 @@ async def lifespan(_app: FastAPI):
     # 装载数据库中保存的系统配置覆盖，使其在运行时生效
     from app.modules.system_settings.service import load_on_startup
 
-    load_on_startup()
+    status = load_on_startup()
+    # 默认只在 health / 配置页暴露降级状态；设置 ZHITEST_SETTINGS_STRICT=true
+    # 且非开发测试环境时改为拒绝启动，避免带着错误配置对外提供服务。
+    if (
+        not status.ok
+        and settings.env not in {"test", "development"}
+        and os.environ.get("ZHITEST_SETTINGS_STRICT", "").lower() == "true"
+    ):
+        raise RuntimeError(f"系统配置装载失败：{status.reason}")
     yield
 
 

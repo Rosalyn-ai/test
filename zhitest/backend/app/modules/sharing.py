@@ -6,8 +6,10 @@
 
 payload 里放 run_id、过期时间戳和随机 nonce。服务端不保存令牌，
 因此不引入数据库迁移；校验时只验证签名与过期时间，任何篡改都会失败。
-签名密钥复用 ``ZHITEST_SECRET_KEY``（hash_token 的同一把密钥），
-没有配置时用一个仅用于本地开发的固定常量，并在文档里提示生产必须配置。
+签名密钥复用 ``ZHITEST_SECRET_KEY``（与 hash_token、配置密钥加密同一把）。
+仅 test / development 允许回退到固定常量；生产环境缺少合格的部署密钥时
+拒绝签发与校验，避免源码里的常量被拿来伪造任意 run_id 的分享链接。
+轮换部署密钥后，所有已签发的链接立即失效。
 
 只读分享只能查看数据报告，不暴露会话、不写库、不受角色影响。
 """
@@ -21,13 +23,41 @@ import time
 from typing import Any
 
 from app.core.config import get_settings
+from app.core.errors import AppError
 
-# 本地开发兜底密钥。生产环境必须通过 ZHITEST_SECRET_KEY 配置。
+# 仅 test / development 使用的兜底密钥。生产环境必须通过 ZHITEST_SECRET_KEY 配置，
+# 否则源码里的常量会让任何人都能为任意 run_id 伪造有效的只读分享链接。
 _DEV_FALLBACK_SECRET = "zhitest-dev-share-secret-change-me"
+# 与 system_settings.service._secret_cipher() 的部署密钥门槛保持一致。
+_MIN_SECRET_LENGTH = 32
+
+
+def require_share_secret() -> str:
+    """返回分享令牌的签名密钥；生产环境缺密钥时直接拒绝签发。
+
+    与 core.security.hash_token()、system_settings.service._secret_cipher()
+    共用同一把 ZHITEST_SECRET_KEY，轮换密钥后已签发的链接立即失效。
+    """
+    settings = get_settings()
+    master = settings.secret_key.strip()
+    if len(master) >= _MIN_SECRET_LENGTH:
+        return master
+    if settings.env in {"test", "development"}:
+        return _DEV_FALLBACK_SECRET
+    raise AppError(
+        503,
+        "SHARE_SECRET_MISSING",
+        "生产环境需配置至少 32 位 ZHITEST_SECRET_KEY 才能使用报告分享",
+    )
 
 
 def _secret() -> str:
-    return get_settings().secret_key or _DEV_FALLBACK_SECRET
+    try:
+        return require_share_secret()
+    except AppError as exc:
+        # 校验侧统一走 ValueError，由 read_shared_report 转成 403 SHARE_LINK_INVALID，
+        # 避免把部署配置错误暴露成 500 或泄露密钥状态。
+        raise ValueError("分享链接不可用") from exc
 
 
 def _b64encode(raw: bytes) -> str:
