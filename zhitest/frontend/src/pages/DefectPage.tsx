@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Button, Drawer, Empty, Select, Space, Table, Tag, Typography } from "antd";
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { errorText } from "../api/client";
-import { getDefect, listDefects, updateDefectStatus, type DefectItem } from "../api/resources";
+import { flagHighRisk, getDefect, listDefects, updateDefectStatus, type DefectItem } from "../api/resources";
 import { useUiStore } from "../stores/ui";
 import { formatTime } from "../utils/format";
 
@@ -17,7 +17,10 @@ export function DefectPage() {
   const projectId = useUiStore((state) => state.selectedProjectId);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [currentId, setCurrentId] = useState<string | null>(null);
+  const [params] = useSearchParams();
+  const requested = params.get("id");
+  const [currentId, setCurrentId] = useState<string | null>(requested);
+  useEffect(() => setCurrentId(requested), [requested]);
   const [error, setError] = useState<string | null>(null);
   const query = useQuery({
     queryKey: ["defects", projectId],
@@ -28,6 +31,15 @@ export function DefectPage() {
     queryKey: ["defect", currentId],
     queryFn: async () => (await getDefect(currentId ?? "")).data,
     enabled: Boolean(currentId),
+  });
+  const flag = useMutation({
+    mutationFn: flagHighRisk,
+    onSuccess: async ({ data }) => {
+      setError(null);
+      queryClient.setQueryData(["defect", data.id], data);
+      await queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    },
+    onError: (caught: unknown) => setError(errorText(caught)),
   });
   const change = useMutation({
     mutationFn: (input: { id: string; status: string }) => updateDefectStatus(input.id, input.status),
@@ -73,10 +85,15 @@ export function DefectPage() {
         />
       )}
       <Drawer title="候选详情" open={currentId !== null} width={560} onClose={() => setCurrentId(null)}>
+        {detail.isError && <Alert type="error" message={errorText(detail.error)} />}
         {detail.data ? (
           <Space direction="vertical" style={{ width: "100%" }} size="middle">
             <Alert type="warning" showIcon message={detail.data.label} />
             <div>{detail.data.title}</div>
+            {detail.data.detail.severity === "high" ? <Tag color="red">高危候选</Tag> : (
+              <Button danger disabled={detail.data.status === "dismissed"} loading={flag.isPending}
+                onClick={() => flag.mutate(detail.data.id)}>标记高危并提醒</Button>
+            )}
             <Select
               value={detail.data.status}
               options={Object.entries(STATUS).map(([value, label]) => ({ value, label }))}

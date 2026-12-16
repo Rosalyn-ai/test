@@ -70,7 +70,8 @@ def _truncate() -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE system_settings, schedule_events, schedules, defect_candidates, notifications, idempotency_records, "
+                "TRUNCATE TABLE model_call_records, model_budget_counters, model_limit_alerts, model_config_drafts, "
+                "system_settings, schedule_events, schedules, defect_candidates, notifications, idempotency_records, "
                 "suite_items, suites, project_members, project_environments, data_reports, run_artifacts, "
                 "run_results, "
                 "test_runs, review_events, test_case_versions, generation_targets, test_cases, "

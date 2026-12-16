@@ -44,6 +44,19 @@ class Settings(BaseSettings):
     )
     llm_model: str = Field(default="deepseek-chat", validation_alias=AliasChoices("ZHITEST_LLM_MODEL"))
     llm_api_key: str = Field(default="", validation_alias=AliasChoices("ZHITEST_LLM_API_KEY"))
+    # US-10.2：模型限额与阈值告警。FR-COM-02 规定一次生成最多 2 次调用且修正/重试共享预算。
+    llm_max_calls_per_generation: int = Field(
+        default=2, validation_alias=AliasChoices("ZHITEST_LLM_MAX_CALLS_PER_GENERATION")
+    )
+    llm_call_budget_per_day: int = Field(
+        default=1000, validation_alias=AliasChoices("ZHITEST_LLM_CALL_BUDGET_PER_DAY")
+    )
+    llm_token_budget_per_day: int = Field(
+        default=1000000, validation_alias=AliasChoices("ZHITEST_LLM_TOKEN_BUDGET_PER_DAY")
+    )
+    llm_alert_threshold_percent: int = Field(
+        default=80, validation_alias=AliasChoices("ZHITEST_LLM_ALERT_THRESHOLD_PERCENT")
+    )
     github_token: str = Field(default="", validation_alias=AliasChoices("ZHITEST_GITHUB_TOKEN"))
     github_proxy: str = Field(default="", validation_alias=AliasChoices("ZHITEST_GITHUB_PROXY"))
     secret_key: str = Field(default="", validation_alias=AliasChoices("ZHITEST_SECRET_KEY"))

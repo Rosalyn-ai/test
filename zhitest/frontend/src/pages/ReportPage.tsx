@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Button, Card, Collapse, Descriptions, List, Space, Tag, Typography } from "antd";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { DownloadOutlined, FilePdfOutlined, FileImageOutlined, LinkOutlined, CopyOutlined } from "@ant-design/icons";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { errorText } from "../api/client";
@@ -19,6 +19,7 @@ export function ReportPage() {
   const [params] = useSearchParams();
   const requested = params.get("run");
   const [runId, setRunId] = useState<string | null>(requested);
+  useEffect(() => setRunId(requested), [requested]);
   const [exportError, setExportError] = useState<string | null>(null);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [shareNotice, setShareNotice] = useState<string | null>(null);

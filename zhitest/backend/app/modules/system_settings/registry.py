@@ -68,6 +68,38 @@ SPECS: tuple[SettingSpec, ...] = (
         description="修改后需重启 API 服务才会生效",
     ),
     SettingSpec(
+        key="limits.maxModelCallsPerGeneration",
+        label="单次生成最多模型调用次数",
+        group="limits",
+        field="llm_max_calls_per_generation",
+        value_type="int",
+        description="一个接口或源码目标的一次生成操作上限，修正与重试共享该预算，取值 1～2",
+    ),
+    SettingSpec(
+        key="limits.modelCallBudgetPerDay",
+        label="每日模型调用次数上限",
+        group="limits",
+        field="llm_call_budget_per_day",
+        value_type="int",
+        description="UTC 自然日内全部生成操作共享的调用次数预算，用尽后调用前即拒绝",
+    ),
+    SettingSpec(
+        key="limits.modelTokenBudgetPerDay",
+        label="每日模型用量上限（Token）",
+        group="limits",
+        field="llm_token_budget_per_day",
+        value_type="int",
+        description="UTC 自然日内累计 Token 用量预算，用尽后调用前即拒绝",
+    ),
+    SettingSpec(
+        key="limits.alertThresholdPercent",
+        label="限额告警阈值（%）",
+        group="limits",
+        field="llm_alert_threshold_percent",
+        value_type="int",
+        description="用量达到该百分比时产生告警并在系统配置页展示，取值 1～100",
+    ),
+    SettingSpec(
         key="security.targetAllowlist",
         label="执行目标白名单",
         group="security",
@@ -130,3 +162,11 @@ def validate_constraints(spec: SettingSpec, value: Any) -> None:
             raise ValueError("模型服务地址必须是合法的 http/https URL")
     if spec.key == "llm.model" and not str(value).strip():
         raise ValueError("模型名称不能为空")
+    if spec.key == "limits.maxModelCallsPerGeneration" and not (1 <= value <= 2):
+        raise ValueError("单次生成最多模型调用次数需为 1 或 2（FR-COM-02 上限为 2）")
+    if spec.key == "limits.modelCallBudgetPerDay" and not (1 <= value <= 1000000):
+        raise ValueError("每日模型调用次数上限需在 1 到 1000000 之间")
+    if spec.key == "limits.modelTokenBudgetPerDay" and not (1 <= value <= 1000000000):
+        raise ValueError("每日模型用量上限需在 1 到 1000000000 之间")
+    if spec.key == "limits.alertThresholdPercent" and not (1 <= value <= 100):
+        raise ValueError("限额告警阈值需为 1 到 100 之间的百分比")

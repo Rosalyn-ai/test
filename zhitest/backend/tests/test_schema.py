@@ -30,4 +30,9 @@ def test_phase1_tables_registered() -> None:
         "schedule_events",
         # Sprint4 US-08.4：执行证据归档
         "run_artifacts",
+        # Sprint5 US-10.2：模型调用记录、预算计数、限额告警与模型配置草稿
+        "model_call_records",
+        "model_budget_counters",
+        "model_limit_alerts",
+        "model_config_drafts",
     }
