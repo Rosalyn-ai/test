@@ -23,6 +23,8 @@ class Project(Base):
     base_url: Mapped[str] = mapped_column(String(500), nullable=False)
     env_label: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="active", server_default="active")
+    # US-01.3：项目首版采用软删除。deleted_at 非空即视为已删除，不再出现在列表与可被检索的资产中。
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     site_scan: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
