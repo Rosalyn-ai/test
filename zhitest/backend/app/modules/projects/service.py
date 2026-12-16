@@ -235,6 +235,10 @@ def delete_project(
             f"项目仍有 {counts['runs']} 个运行、{counts['generationTasks']} 个生成任务未完成，请等待终态或显式取消后再删除",
         )
     now = datetime.now(timezone.utc)
+    original_name = project.name
+    # (owner_id, name) 是唯一约束，软删行仍占名额；改名释放原名，允许用户重建同名项目。
+    suffix = f"（已删除 {now:%Y%m%d%H%M%S}-{str(project.id)[:8]}）"
+    project.name = f"{original_name[: max(1, 100 - len(suffix))]}{suffix}"
     project.deleted_at = now
     project.updated_at = now
     write_audit(
@@ -243,7 +247,7 @@ def delete_project(
         actor_id=user.id,
         resource_type="project",
         resource_id=str(project.id),
-        detail={"name": project.name, "mode": "soft", "evidencePolicy": "retention"},
+        detail={"name": original_name, "mode": "soft", "evidencePolicy": "retention"},
         ip=ip,
     )
     return project

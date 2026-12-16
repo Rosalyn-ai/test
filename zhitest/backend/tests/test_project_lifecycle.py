@@ -140,6 +140,21 @@ def test_soft_delete_hides_project_and_keeps_evidence(client: TestClient, db_ses
     assert _audit_count(db_session, "project.delete") == 1
 
 
+def test_soft_deleted_name_can_be_reused(client: TestClient, db_session: Session) -> None:
+    """软删行仍占 (owner_id, name) 唯一约束；删除应释放原名，允许重建同名项目。"""
+    login(client)
+    pid = _create(client, "同名项目")
+    assert client.delete(f"/api/v1/projects/{pid}").status_code == 200
+
+    recreated = client.post(
+        "/api/v1/projects",
+        json={"name": "同名项目", "description": "", "baseUrl": "http://127.0.0.1:9001", "envLabel": "测试"},
+    )
+    assert recreated.status_code == 201, recreated.text
+    assert recreated.json()["data"]["id"] != pid
+    assert client.get("/api/v1/projects").json()["data"]["total"] == 1
+
+
 def test_cross_owner_and_missing_project_are_not_found(client: TestClient) -> None:
     login(client)
     missing = uuid.uuid4()
