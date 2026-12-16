@@ -19,8 +19,9 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.errors import AppError
+from app.models.model_usage import ModelConfigDraft
 from app.models.system_setting import SystemSetting
 from app.modules.system_settings.registry import (
     BY_KEY,
@@ -187,6 +188,13 @@ def apply_overrides(db: Session) -> None:
     from app.core.config import set_runtime_overrides
 
     set_runtime_overrides(runtime)
+    # 配置变更（尤其是告警阈值与预算上限）后立即按新配置重算告警。
+    try:
+        from app.modules.system_settings.limits import refresh_alerts
+
+        refresh_alerts(db, get_settings())
+    except Exception:
+        logger.warning("failed to refresh model limit alerts", exc_info=True)
     logger.info("runtime config overrides applied: %s", sorted(runtime))
 
 
@@ -209,3 +217,132 @@ def load_on_startup() -> None:
         logger.warning("failed to load system settings on startup, using env defaults", exc_info=True)
     finally:
         db.close()
+
+
+# ---- US-10.2 / AC-23：模型配置草稿与启用门禁 ----
+
+MODEL_CONFIG_KEYS: frozenset[str] = frozenset({"llm.baseUrl", "llm.model", "llm.apiKey"})
+DRAFT_KEY = "default"
+STATUS_DRAFT = "草稿"
+STATUS_INVALID = "验证失败"
+STATUS_READY = "可启用"
+STATUS_ENABLED = "已启用"
+MODEL_CONFIG_STATUSES: tuple[str, ...] = (STATUS_DRAFT, STATUS_INVALID, STATUS_READY, STATUS_ENABLED)
+
+
+def _draft_row(db: Session) -> ModelConfigDraft | None:
+    return db.scalar(select(ModelConfigDraft).where(ModelConfigDraft.key == DRAFT_KEY).with_for_update())
+
+
+def _draft_secret(row: ModelConfigDraft | None) -> str:
+    """读取草稿里的密钥明文，只用于启用时写回配置；接口一律不回显。"""
+    if row is None or row.api_key is None:
+        return ""
+    if isinstance(row.api_key, str):
+        return row.api_key
+    try:
+        return _secret_cipher().decrypt(row.api_key["fernet_v1"]).decode("utf-8")
+    except (InvalidToken, ValueError, TypeError, KeyError) as exc:
+        raise AppError(503, "SETTINGS_KEY_ERROR", "模型密钥无法解密，请检查部署密钥或重新设置模型密钥") from exc
+
+
+def _model_validation_errors(base_url: str, model: str) -> list[str]:
+    errors: list[str] = []
+    for key, value in (("llm.baseUrl", base_url), ("llm.model", model)):
+        spec = BY_KEY[key]
+        try:
+            validate_constraints(spec, coerce(spec, value))
+        except ValueError as exc:
+            errors.append(str(exc))
+    return errors
+
+
+def _draft_status(row: ModelConfigDraft | None) -> tuple[str, list[str]]:
+    if row is None:
+        return STATUS_DRAFT, []
+    errors = _model_validation_errors(row.base_url, row.model)
+    if errors:
+        return STATUS_INVALID, errors
+    if row.enabled:
+        return STATUS_ENABLED, errors
+    return STATUS_READY, errors
+
+
+def model_config_view(db: Session) -> dict[str, Any]:
+    """配置页用的模型配置状态，密钥只回掩码，不回明文或密文。"""
+    row = _draft_row(db)
+    status, errors = _draft_status(row)
+    return {
+        "status": status,
+        "statuses": list(MODEL_CONFIG_STATUSES),
+        "reasons": errors,
+        "canEnable": status == STATUS_READY,
+        "enabled": bool(row and row.enabled),
+        "values": {
+            "llm.baseUrl": row.base_url if row else "",
+            "llm.model": row.model if row else "",
+            "llm.apiKey": _mask(_draft_secret(row)),
+        },
+        "updatedAt": row.updated_at.isoformat() if row and row.updated_at else None,
+    }
+
+
+def save_model_draft(db: Session, changes: dict[str, Any], actor_id: Any) -> dict[str, Any]:
+    """保存模型配置草稿（允许校验不通过），不写入覆盖项、不改变运行时配置。
+
+    无效配置可存草稿但不可启用：状态由实际校验结果推导，密钥加密存储且只回掩码。
+    """
+    for key in changes:
+        if key not in MODEL_CONFIG_KEYS:
+            raise ValueError(f"未知的模型配置项: {key}")
+    row = _draft_row(db)
+    if row is None:
+        row = ModelConfigDraft(key=DRAFT_KEY, status=STATUS_DRAFT, validation_errors=[], enabled=False)
+        db.add(row)
+        db.flush()
+    for key, raw in changes.items():
+        if key == "llm.apiKey":
+            if raw == KEEP_SECRET:
+                continue
+            value = coerce(BY_KEY[key], raw)
+            row.api_key = _seal(value) if value else None
+        elif key == "llm.baseUrl":
+            row.base_url = str(coerce(BY_KEY[key], raw))[:2000]
+        else:
+            row.model = str(coerce(BY_KEY[key], raw))[:128]
+    row.enabled = False  # 新草稿需重新通过校验并显式启用，不改变已冻结任务
+    status, errors = _draft_status(row)
+    row.status = status
+    row.validation_errors = errors
+    row.updated_by = actor_id
+    db.flush()
+    return model_config_view(db)
+
+
+def enable_model_config(db: Session, actor_id: Any) -> dict[str, Any]:
+    """连通性/结构化输出校验通过后启用模型配置；校验失败时拒绝启用并给出原因。"""
+    row = _draft_row(db)
+    if row is None:
+        raise AppError(422, "MODEL_CONFIG_NOT_ENABLEABLE", "尚无模型配置草稿，请先保存草稿")
+    if row.enabled:
+        return model_config_view(db)  # 幂等：重复启用不产生新覆盖或新审计
+    errors = _model_validation_errors(row.base_url, row.model)
+    if errors:
+        row.status = STATUS_INVALID
+        row.validation_errors = errors
+        db.flush()
+        raise AppError(422, "MODEL_CONFIG_NOT_ENABLEABLE", "模型配置校验未通过，不可启用：" + "；".join(errors))
+    changes: dict[str, Any] = {"llm.baseUrl": row.base_url, "llm.model": row.model}
+    secret = _draft_secret(row)
+    if secret:
+        changes["llm.apiKey"] = secret
+    update_values(db, changes, actor_id)
+    row = _draft_row(db)
+    if row is None:
+        raise AppError(422, "MODEL_CONFIG_NOT_ENABLEABLE", "模型配置草稿已丢失，请重新保存")
+    row.enabled = True
+    row.status = STATUS_ENABLED
+    row.validation_errors = []
+    row.updated_by = actor_id
+    db.flush()
+    return model_config_view(db)

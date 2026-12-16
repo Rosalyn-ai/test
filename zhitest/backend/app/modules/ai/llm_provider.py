@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections import Counter
 from typing import Any
 from urllib.parse import urlsplit
@@ -82,12 +83,16 @@ SCHEMA_EXAMPLE = {
 
 class LLMGenerationProvider:
     name = "llm"
+    # US-10.2：调用记录里的 Prompt 版本与策略标识，不含 Prompt 正文或密钥。
+    prompt_version = "generate-v1"
 
     def __init__(self, *, base_url: str, model: str, api_key: str, transport: httpx.BaseTransport | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self._api_key = api_key
         self._transport = transport
+        self.last_usage: dict[str, Any] = {}
+        self.last_duration_ms: int = 0
 
     def generate(
         self, *, project_name: str, contract: dict[str, Any], detection_guidance: str | None = None
@@ -177,6 +182,8 @@ class LLMGenerationProvider:
         if not json_mode and _host(self.base_url) == "api.deepseek.com" and self.model.startswith("deepseek-v4-"):
             payload["thinking"] = {"type": "disabled"}
         logger.info("llm request model=%s url_host=%s", self.model, _host(self.base_url))
+        started = time.monotonic()
+        self.last_usage = {}
         try:
             with httpx.Client(timeout=30, transport=self._transport) as client:
                 response = client.post(
@@ -185,10 +192,22 @@ class LLMGenerationProvider:
                     json=payload,
                 )
         except httpx.HTTPError as exc:
+            self.last_duration_ms = int((time.monotonic() - started) * 1000)
             raise ValueError(f"模型连接失败（{type(exc).__name__}）") from exc
         if response.status_code >= 400:
+            self.last_duration_ms = int((time.monotonic() - started) * 1000)
             raise ValueError(f"模型服务返回 {response.status_code}")
         body = response.json()
+        # 只提取 OpenAI 兼容的用量字段，绝不把响应正文或密钥写进调用记录。
+        if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+            self.last_usage = {
+                key: value
+                for key, value in body["usage"].items()
+                if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            }
+        self.last_duration_ms = int((time.monotonic() - started) * 1000)
         try:
             content = body["choices"][0]["message"]["content"]
             if not isinstance(content, str) or not content.strip():

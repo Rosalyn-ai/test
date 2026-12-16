@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -26,6 +27,14 @@ from app.models.user import User
 from app.modules.ai.demo_contract import DEMO_CONTRACT
 from app.modules.audit.service import write_audit
 from app.modules.projects.service import get_owned_project, get_writable_project
+from app.modules.system_settings.limits import (
+    GenerationCallMeter,
+    ModelLimitExceeded,
+    classify_model_failure,
+    elapsed_ms,
+    generation_operation_key,
+    preflight_limits,
+)
 
 METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -127,6 +136,8 @@ def create_generation_task(
     db: Session, user: User, project_id: uuid.UUID, ip: str | None, *, detection_guidance: str | None = None
 ) -> GenerationTask:
     project = get_writable_project(db, user, project_id)
+    # FR-TASK-01 / US-10.2：提交前统一校验预算和资源，用尽时返回独立失败原因。
+    preflight_limits(db)
     endpoints = list(
         db.scalars(
             select(ApiEndpoint).where(ApiEndpoint.project_id == project.id, ApiEndpoint.disabled.is_(False))
@@ -1258,10 +1269,22 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
             spec_version = endpoint.spec_version
             target.attempts += 1
             db.commit()
+            # US-10.2：调用前统一校验预算，修正与传输重试共享同一份操作级调用预算。
+            meter = GenerationCallMeter(
+                db,
+                operation_key=generation_operation_key(task.id, target_id),
+                model=str(task.model_name or getattr(provider, "model", None) or provider.name),
+                prompt_version=str(getattr(provider, "prompt_version", "generate-v1")),
+                strategy="retry-correction-shared-budget",
+                input_version=f"spec:{spec_version}",
+                provider=provider,
+            )
+            started = time.monotonic()
             try:
                 generation_options = {}
                 if isinstance(provider, LLMGenerationProvider) and task.detection_guidance:
                     generation_options["detection_guidance"] = task.detection_guidance
+                meter.reserve()
                 drafted = provider.generate(project_name=project.name, contract=endpoint.contract, **generation_options)
                 accepted, errors = partition_generated_cases(list(drafted or []), endpoint.contract)
                 if not accepted:
@@ -1281,10 +1304,21 @@ def process_generation_task(db: Session, task_id: uuid.UUID, provider: Any = Non
                 current.status = "succeeded"
                 current.error = ("部分用例未采用：" + "；".join(errors))[:500] if errors else None
                 db.commit()
+                meter.record(result="succeeded", duration_ms=elapsed_ms(started))
                 saved = True
                 break
+            except ModelLimitExceeded as exc:
+                db.rollback()
+                meter.record(result="rejected", failure_reason=exc.code, duration_ms=elapsed_ms(started))
+                last_error = f"[{exc.code}] {exc.message}"
+                break  # 预算拒绝不重试，也不删除其他已生成草稿
             except Exception as exc:
                 db.rollback()
+                meter.record(
+                    result="failed",
+                    failure_reason=classify_model_failure(exc),
+                    duration_ms=elapsed_ms(started),
+                )
                 last_error = str(exc)
         if not saved:
             current = db.get(GenerationTarget, target_id)

@@ -622,6 +622,63 @@ export interface SystemSettingItem {
   customized: boolean;
 }
 
+export interface ModelCallRecordItem {
+  operationKey: string;
+  attemptNo: number;
+  model: string;
+  promptVersion: string;
+  strategy: string;
+  inputVersion: string;
+  durationMs: number;
+  usage: Record<string, number>;
+  result: string;
+  failureReason: string | null;
+  createdAt: string | null;
+}
+
+export interface ModelLimitAlertItem {
+  level: "warning" | "exhausted";
+  metric: string;
+  message: string;
+  thresholdPercent: number;
+  currentValue: number;
+  limitValue: number;
+  createdAt: string | null;
+}
+
+/** US-10.2 管理员配置页的限额用量与阈值告警状态。 */
+export interface ModelLimitsData {
+  config: {
+    maxCallsPerGeneration: number;
+    callBudgetPerDay: number;
+    tokenBudgetPerDay: number;
+    alertThresholdPercent: number;
+  };
+  usage: {
+    day: string;
+    usedCalls: number;
+    usedTokens: number;
+    callPercent: number;
+    tokenPercent: number;
+    remainingCalls: number;
+    remainingTokens: number;
+  };
+  level: "normal" | "warning" | "exhausted";
+  alerts: ModelLimitAlertItem[];
+  recentCalls: ModelCallRecordItem[];
+}
+
+/** 第 9 章模型配置状态：草稿、验证失败、可启用、已启用。密钥只回掩码。 */
+export interface ModelConfigData {
+  status: "草稿" | "验证失败" | "可启用" | "已启用";
+  statuses: string[];
+  reasons: string[];
+  canEnable: boolean;
+  enabled: boolean;
+  values: { "llm.baseUrl": string; "llm.model": string; "llm.apiKey": string };
+  updatedAt: string | null;
+}
+
 export interface SystemSettingsData {
   items: SystemSettingItem[];
   overview: {
@@ -631,6 +688,8 @@ export interface SystemSettingsData {
     userCount: number;
     projectCount: number;
   };
+  modelConfig: ModelConfigData;
+  limits: ModelLimitsData;
 }
 
 /** 密钥项保持不变时回传该占位符，后端不会覆盖原值。 */
@@ -646,6 +705,21 @@ export function saveSystemSettings(changes: Record<string, string | number | boo
 
 export function resetSystemSettings() {
   return unwrap<SystemSettingsData>(http.post("/settings/reset"));
+}
+
+export function getModelLimits() {
+  return unwrap<ModelLimitsData>(http.get("/settings/limits"));
+}
+
+/** AC-23：无效配置按未启用草稿保存，密钥用 KEEP_SECRET 表示不修改。 */
+export function saveModelConfigDraft(changes: Record<string, string>) {
+  return unwrap<{ modelConfig: ModelConfigData }>(http.post("/settings/model-config/draft", { changes }));
+}
+
+export function enableModelConfig() {
+  return unwrap<{ modelConfig: ModelConfigData; items: SystemSettingItem[]; limits: ModelLimitsData }>(
+    http.post("/settings/model-config/enable"),
+  );
 }
 
 export function getSettingsAudit() {
